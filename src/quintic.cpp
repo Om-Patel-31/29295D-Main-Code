@@ -1,4 +1,4 @@
-#include "quintic.h" // Include quintic/trapezoidal profile, curve, and PID declarations
+#include "quintic.h" // Include quintic/trapezoidal profile and joystick curve declarations
 #include <algorithm> // Include std::max, std::min
 #include <cmath>     // Include math library for fabs, sqrt, isfinite
 
@@ -267,82 +267,4 @@ double QuinticCurve::Calculate(double input_pct) const
     const double norm5 = norm * norm * norm * norm * norm;
     const double shaped = (linear_weight_ * norm) + (quintic_weight_ * norm5);
     return sign * shaped * 100.0;
-}
-
-// ============================================================================
-// 4. Discrete PID Controller Implementation
-// ============================================================================
-
-PID::PID(double kp, double ki, double kd, double integral_max)
-    : kp_(kp),
-      ki_(ki),
-      kd_(kd),
-      integral_max_(integral_max),
-      integral_(0.0),
-      prev_error_(0.0),
-      hold_timer_(0.0),
-      first_run_(true)
-{
-}
-
-void PID::SetGains(double kp, double ki, double kd, double integral_max)
-{
-    kp_ = kp;
-    ki_ = ki;
-    kd_ = kd;
-    integral_max_ = integral_max;
-}
-
-void PID::Reset()
-{
-    integral_ = 0.0;
-    prev_error_ = 0.0;
-    hold_timer_ = 0.0;
-    first_run_ = true;
-}
-
-double PID::Calculate(double error, double dt)
-{
-    if (!std::isfinite(error) || !std::isfinite(dt) || dt <= 0.0) {
-        return 0.0;
-    }
-
-    const double p_term = kp_ * error;
-
-    integral_ += error * dt;
-    if (integral_max_ > 0.0) {
-        if (integral_ > integral_max_) {
-            integral_ = integral_max_;
-        } else if (integral_ < -integral_max_) {
-            integral_ = -integral_max_;
-        }
-    }
-    const double i_term = ki_ * integral_;
-
-    double derivative = 0.0;
-    if (!first_run_) {
-        derivative = (error - prev_error_) / dt;
-    } else {
-        first_run_ = false;
-    }
-    const double d_term = kd_ * derivative;
-
-    prev_error_ = error;
-
-    return p_term + i_term + d_term;
-}
-
-double PID::Calculate(double target, double measured, double dt)
-{
-    return Calculate(target - measured, dt);
-}
-
-bool PID::IsSettled(double tolerance, double dt, double hold_time_s)
-{
-    if (std::fabs(prev_error_) <= tolerance) {
-        hold_timer_ += dt;
-    } else {
-        hold_timer_ = 0.0;
-    }
-    return hold_timer_ >= hold_time_s;
 }

@@ -39,7 +39,7 @@ public:
     double driver_slew_raised_scale;    // Slew multiplier when lift is raised (anti-tip)
     double driver_speed_raised_scale;   // Max throttle scale when lift is raised (anti-tip)
     bool driver_use_curvature;          // true = Cheesy/curvature drive, false = quintic arcade
-    double driver_active_brake_kp;      // Optional active brake P gain (V/in, 0 = disabled)
+    double driver_active_brake_max_v;   // Optional LADRC active brake max voltage (Volts, 0 = disabled)
 
     // ---- 3. Linear LADRC & ESO Parameters (Drive/Longitudinal) ----
     double drive_b0;                    // Drivetrain linear acceleration authority b₀ (in/s² per Volt)

@@ -3,6 +3,7 @@
 
 #include <algorithm> // std::max
 #include <cmath>     // std::fabs, std::isfinite
+#include "ladrc2.h"  // Ladrc2 active-brake position hold
 #include "quintic.h" // QuinticCurve joystick shaper
 #include "tuning.h"  // RobotTuning driver gains, slew limits, voltage limits
 
@@ -114,39 +115,48 @@ struct DriverSlewLimiter
     }
 };
 
-// Optional soft proportional active-brake helper (resists coast drift without
-// harsh firmware hold heating when sticks are inside deadband)
+// Optional LADRC active-brake helper (resists coast drift & pushing via ZOH ESO
+// without harsh firmware hold heating when sticks are inside deadband)
 struct DriverActiveBrake
 {
     bool latched;
     double latch_left_in;
     double latch_right_in;
+    Ladrc2 left_ladrc;
+    Ladrc2 right_ladrc;
 
     DriverActiveBrake()
         : latched(false),
           latch_left_in(0.0),
-          latch_right_in(0.0)
+          latch_right_in(0.0),
+          left_ladrc(tuning.drive_wc(), tuning.drive_b0, tuning.drive_wo(), tuning.drive_max_disturb),
+          right_ladrc(tuning.drive_wc(), tuning.drive_b0, tuning.drive_wo(), tuning.drive_max_disturb)
     {
     }
 
-    // Clears latched hold reference when leaving deadband or switching brake mode
+    // Clears latched hold reference and resets observers when leaving deadband
     void Release()
     {
         latched = false;
         latch_left_in = 0.0;
         latch_right_in = 0.0;
+        left_ladrc.Reset(0.0, 0.0);
+        right_ladrc.Reset(0.0, 0.0);
     }
 
-    // Latches left/right wheel positions on the first deadband cycle, then computes
-    // soft proportional holding voltages clamped to ±max_brake_v (default 3.0 V).
-    void Update(double left_pos_in, double right_pos_in,
-                double kp_v_per_in,
+    // Latches left/right wheel positions on the first deadband cycle, then runs
+    // independent per-side LADRC position holds clamped to ±max_brake_v (default 3.0 V).
+    void Update(double dt_s,
+                double left_pos_in, double right_pos_in,
                 double& out_left_v, double& out_right_v,
-                double max_brake_v = 3.0)
+                double max_brake_v = 3.0,
+                const RobotTuning& cfg = tuning)
     {
-        if (!std::isfinite(left_pos_in) || !std::isfinite(right_pos_in) ||
-            !std::isfinite(kp_v_per_in) || kp_v_per_in <= 0.0 ||
-            !std::isfinite(max_brake_v) || max_brake_v <= 0.0) {
+        if (!std::isfinite(dt_s) || dt_s <= 0.0 || dt_s > 1.0 ||
+            !std::isfinite(left_pos_in) || !std::isfinite(right_pos_in) ||
+            !std::isfinite(max_brake_v) || max_brake_v <= 0.0 ||
+            !std::isfinite(cfg.drive_b0) || cfg.drive_b0 <= 1e-6 ||
+            !std::isfinite(cfg.drive_settle_time) || cfg.drive_settle_time <= 1e-4) {
             out_left_v = 0.0;
             out_right_v = 0.0;
             return;
@@ -155,16 +165,22 @@ struct DriverActiveBrake
         if (!latched) {
             latch_left_in = left_pos_in;
             latch_right_in = right_pos_in;
+            left_ladrc = Ladrc2(cfg.drive_wc(), cfg.drive_b0, cfg.drive_wo(), cfg.drive_max_disturb);
+            right_ladrc = Ladrc2(cfg.drive_wc(), cfg.drive_b0, cfg.drive_wo(), cfg.drive_max_disturb);
+            left_ladrc.Reset(left_pos_in, 0.0);
+            right_ladrc.Reset(right_pos_in, 0.0);
             latched = true;
             out_left_v = 0.0;
             out_right_v = 0.0;
             return;
         }
 
-        out_left_v = ClampDriverDouble(kp_v_per_in * (latch_left_in - left_pos_in),
-                                       -max_brake_v, max_brake_v);
-        out_right_v = ClampDriverDouble(kp_v_per_in * (latch_right_in - right_pos_in),
-                                        -max_brake_v, max_brake_v);
+        const double raw_l = left_ladrc.Update(dt_s, left_pos_in, latch_left_in, 0.0, 0.0);
+        const double raw_r = right_ladrc.Update(dt_s, right_pos_in, latch_right_in, 0.0, 0.0);
+        out_left_v = ClampDriverDouble(raw_l, -max_brake_v, max_brake_v);
+        out_right_v = ClampDriverDouble(raw_r, -max_brake_v, max_brake_v);
+        left_ladrc.SetAppliedInput(out_left_v);
+        right_ladrc.SetAppliedInput(out_right_v);
     }
 };
 
@@ -376,7 +392,7 @@ private:
     QuinticCurve throttle_curve_;    // Forward/reverse joystick shaper (Axis 3)
     QuinticCurve turn_curve_;        // Steering joystick shaper (Axis 1)
     DriverSlewLimiter slew_limiter_; // Per-side anti-tip voltage slew limiter
-    DriverActiveBrake active_brake_; // Optional soft P-brake when idle
+    DriverActiveBrake active_brake_; // Optional LADRC active-brake hold when idle
     double left_volts_;              // Last commanded left side voltage
     double right_volts_;             // Last commanded right side voltage
     double last_max_volts_;          // Effective height-scaled speed ceiling

@@ -26,7 +26,7 @@ RobotTuning tuning = {
     0.45,                           // driver_slew_raised_scale: Slew rate multiplier when lift is raised (anti-tip)
     0.50,                           // driver_speed_raised_scale: Throttle cap multiplier when lift is raised
     false,                          // driver_use_curvature: false = quintic arcade, true = curvature/cheesy drive
-    0.0,                            // driver_active_brake_kp: Active hold proportional gain (V/in, 0 = disabled)
+    0.0,                            // driver_active_brake_max_v: LADRC active hold max voltage (Volts, 0 = disabled)
 
     // ---- 3. Linear LADRC & ESO Parameters (Drive) ----
     52.0,                           // drive_b0: Linear acceleration control authority b₀ (in/s² per Volt)

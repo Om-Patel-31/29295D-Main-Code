@@ -4,15 +4,14 @@
 #include <cmath> // Include math library for fabs and sqrt
 
 // ============================================================================
-// Motion Profiles (Quintic & Trapezoidal), Driver Input Shaper, and PID System
+// Motion Profiles (Quintic & Trapezoidal) & Driver Input Shaper
 // ============================================================================
-// Unifies smooth motion profiling and feedback mechanisms:
+// Unifies smooth motion profiling and joystick shaping:
 // 1. QuinticProfile: C² continuous minimum-jerk profile for autonomous motion.
 // 2. TrapezoidalProfile (MotionProfile1D): Time-optimal accel/cruise/decel
 //    profile supporting non-zero v_start and v_end for faster long moves and
 //    motion chaining.
 // 3. QuinticCurve: 5th-order polynomial joystick shaper (used by Drivetrain).
-// 4. PID: Discrete feedback controller with anti-windup clamping.
 // ============================================================================
 
 // State packet produced by sampling a 1D trajectory profile
@@ -115,35 +114,6 @@ private:
     double deadband_;       // Deadband threshold percentage
     double linear_weight_;  // Linear component weighting coefficient
     double quintic_weight_; // Quintic (5th power) component weighting coefficient
-};
-
-// Discrete PID controller with anti-windup clamping and settle detection
-class PID
-{
-public:
-    PID(double kp = 0.0, double ki = 0.0, double kd = 0.0, double integral_max = 0.0);
-
-    void SetGains(double kp, double ki, double kd, double integral_max = 0.0);
-    double Calculate(double error, double dt);
-    double Calculate(double target, double measured, double dt);
-    void Reset();
-    bool IsSettled(double tolerance, double dt, double hold_time_s = 0.1);
-
-    double kp() const { return kp_; }
-    double ki() const { return ki_; }
-    double kd() const { return kd_; }
-    double error() const { return prev_error_; }
-    double integral() const { return integral_; }
-
-private:
-    double kp_;
-    double ki_;
-    double kd_;
-    double integral_max_;
-    double integral_;
-    double prev_error_;
-    double hold_timer_;
-    bool first_run_;
 };
 
 #endif // QUINTIC_H

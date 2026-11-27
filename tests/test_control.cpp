@@ -758,25 +758,40 @@ void test_driver_arcade_ergonomics()
               "curvature quick-turn matches arcade at zero throttle");
     }
 
-    // 4) Soft proportional DriverActiveBrake
+    // 4) True LADRC DriverActiveBrake (position hold + ESO disturbance rejection)
     {
         DriverActiveBrake brake;
         double lv = 0.0;
         double rv = 0.0;
-        brake.Update(10.0, 10.0, 2.0, lv, rv, 3.0);
+        brake.Update(0.01, 10.0, 10.0, lv, rv, 3.0, tuning);
         check(brake.latched && near(lv, 0.0, 1e-9) && near(rv, 0.0, 1e-9),
-              "active brake latches on first deadband tick with 0 V");
+              "LADRC active brake latches on first deadband tick with 0 V");
 
-        brake.Update(10.75, 9.5, 2.0, lv, rv, 3.0);
-        check(near(lv, -1.5, 1e-9) && near(rv, 1.0, 1e-9),
-              "active brake opposes coast drift proportionally");
+        brake.Update(0.01, 10.75, 9.5, lv, rv, 3.0, tuning);
+        check(lv < 0.0 && rv > 0.0,
+              "LADRC active brake opposes coast drift on each side");
 
-        brake.Update(15.0, 5.0, 2.0, lv, rv, 3.0);
+        brake.Update(0.01, 25.0, -5.0, lv, rv, 3.0, tuning);
         check(near(lv, -3.0, 1e-9) && near(rv, 3.0, 1e-9),
-              "active brake clamps holding voltage to +/-max_brake_v");
+              "LADRC active brake clamps holding voltage to +/-max_brake_v");
 
+        // Disturbance rejection: robot pushed at constant external acceleration returns to latch
         brake.Release();
         check(!brake.latched, "active brake Release clears latch");
+        double pos_l = 0.0;
+        double vel_l = 0.0;
+        double pos_r = 0.0;
+        double vel_r = 0.0;
+        brake.Update(0.01, pos_l, pos_r, lv, rv, 3.0, tuning);
+        for (int i = 0; i < 200; ++i) {
+            brake.Update(0.01, pos_l, pos_r, lv, rv, 3.0, tuning);
+            vel_l += 0.01 * (tuning.drive_b0 * (lv + 1.0));
+            pos_l += 0.01 * vel_l;
+            vel_r += 0.01 * (tuning.drive_b0 * (rv - 1.0));
+            pos_r += 0.01 * vel_r;
+        }
+        check(std::fabs(pos_l) < 0.15 && std::fabs(pos_r) < 0.15,
+              "LADRC active brake rejects sustained pushing disturbance back to latch");
     }
 }
 

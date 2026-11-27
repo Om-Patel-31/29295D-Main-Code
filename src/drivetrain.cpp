@@ -7,7 +7,6 @@
 
 namespace
 {
-    const double kActiveBrakeMaxVolts = 3.0;
     const double kDriveOverheatTempC = 55.0;
     const double kDefaultDriverDtS = 0.02;
 
@@ -153,18 +152,20 @@ void Drivetrain::Arcade(double fwd_pct,
         if (hold_mode_) {
             // Defense / climbing hold mode
             Stop(vex::hold);
-        } else if (std::isfinite(tuning.driver_active_brake_kp) &&
-                   tuning.driver_active_brake_kp > 0.0) {
-            // Soft clamped proportional active brake (±3.0 V) resists coast drift
+        } else if (std::isfinite(tuning.driver_active_brake_max_v) &&
+                   tuning.driver_active_brake_max_v > 0.0) {
+            // Clamped LADRC active brake resists coast drift and external pushing
             // without triggering high-current firmware hold heating
             double brake_left_v = 0.0;
             double brake_right_v = 0.0;
-            active_brake_.Update(average_left_inches(),
+            const double dt_safe = (std::isfinite(dt_s) && dt_s > 0.0) ? dt_s : kDefaultDriverDtS;
+            active_brake_.Update(dt_safe,
+                                 average_left_inches(),
                                  average_right_inches(),
-                                 tuning.driver_active_brake_kp,
                                  brake_left_v,
                                  brake_right_v,
-                                 kActiveBrakeMaxVolts);
+                                 tuning.driver_active_brake_max_v,
+                                 tuning);
             SetVoltage(brake_left_v, brake_right_v);
             slew_limiter_.SetState(left_volts_, right_volts_);
         } else {
