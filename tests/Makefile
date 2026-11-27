@@ -1,13 +1,35 @@
-# Desktop-only C++11 test build; it links the VEX-free control modules.
+# Desktop-only C++11 host unit test build (ZERO VEX SDK / vex.h dependency).
 CXX ?= g++
-CXXFLAGS ?= -std=c++11 -Wall -Wextra -pedantic -I../include
-# Default target builds and runs the complete control test executable.
+CXXFLAGS ?= -std=c++11 -O2 -Wall -Wextra -Werror -I../include
+
+ifeq ($(OS),Windows_NT)
+EXE := .exe
+else
+EXE :=
+endif
+
+TARGET := test_control$(EXE)
+
+PURE_SRCS := \
+	../src/tuning.cpp \
+	../src/ladrc2.cpp \
+	../src/odometry.cpp \
+	../src/quintic.cpp \
+	../src/bezier.cpp \
+	../src/drive_controller.cpp \
+	../src/localization.cpp \
+	../src/subsystems.cpp \
+	../src/drivetrain.cpp
+
+.PHONY: all test clean
+
 all: test
-test: test_control
-# The target intentionally excludes robot.cpp and all VEX hardware APIs.
-test_control: test_control.cpp ../src/ladrc2.cpp ../src/scurve.cpp ../src/bezier.cpp ../src/odometry.cpp ../src/drive.cpp
-	$(CXX) $(CXXFLAGS) -Werror $^ -o $@
-	./test_control
-# Remove only the generated desktop test executable.
+
+test: $(TARGET)
+	./$(TARGET)
+
+$(TARGET): test_control.cpp $(PURE_SRCS)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
 clean:
-	rm -f test_control
+	rm -f test_control test_control.exe

@@ -72,7 +72,9 @@ A cubic Bézier curve is represented by four control points. The implementation 
 
 ### A. Research question and comparator
 
-`TODO: State one primary question and preregistered primary outcome.` The recommended initial study is repeatable straight and curved path tracking with LADRC compared against a clearly specified, properly tuned drivetrain baseline. The lift PID elsewhere in the repository is not a drivetrain comparator. Keep hardware, sensors, reference trajectories, test conditions, tuning effort, and stopping criteria comparable. State whether tuning is performed on separate data from evaluation trials.
+`TODO: State one primary question and preregistered primary outcome.` The recommended initial study is repeatable straight and curved path tracking with LADRC compared against a clearly specified, properly tuned drivetrain baseline. The lift first-order LADRC gravity-hold test is a separate manipulator experiment, not a drivetrain comparator. Keep hardware, sensors, reference trajectories, test conditions, tuning effort, and stopping criteria comparable. State whether tuning is performed on separate data from evaluation trials.
+
+The autonomous selector provides four hardware data runs: `4` straight drive, `5` in-place turn, `6` curved path, and `7` lift gravity rejection. Set `default_auton_selection` in [src/main.cpp](src/main.cpp), insert the SD card, and run one selection per trial. Each run creates a uniquely named `research_NNN.csv` file with controller, sensor, and motor telemetry.
 
 ### B. Apparatus and calibration
 

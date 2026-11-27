@@ -1,23 +1,26 @@
 #ifndef QUINTIC_H
 #define QUINTIC_H
 
-#include <cmath>     // Include math library for fabs and sqrt
+#include <cmath> // Include math library for fabs and sqrt
 
 // ============================================================================
-// Quintic Polynomial Trajectory, Driver Input Shaper, and PID System
+// Motion Profiles (Quintic & Trapezoidal), Driver Input Shaper, and PID System
 // ============================================================================
-// Unifies all smooth motion profiling and feedback mechanisms:
-// 1. QuinticProfile: C^2 continuous minimum-jerk profile for autonomous motion.
-// 2. QuinticCurve: 5th-order polynomial joystick shaper (used by Drivetrain).
-// 3. PID: Discrete feedback controller with anti-windup clamping.
+// Unifies smooth motion profiling and feedback mechanisms:
+// 1. QuinticProfile: C² continuous minimum-jerk profile for autonomous motion.
+// 2. TrapezoidalProfile (MotionProfile1D): Time-optimal accel/cruise/decel
+//    profile supporting non-zero v_start and v_end for faster long moves and
+//    motion chaining.
+// 3. QuinticCurve: 5th-order polynomial joystick shaper (used by Drivetrain).
+// 4. PID: Discrete feedback controller with anti-windup clamping.
 // ============================================================================
 
-// State packet produced by sampling a quintic trajectory profile
+// State packet produced by sampling a 1D trajectory profile
 struct QuinticState
 {
-    double position;     // Reference position r1 (displacement in mm or angle in rad)
-    double velocity;     // Reference velocity r2 (speed in mm/s or turn rate in rad/s)
-    double acceleration; // Reference acceleration feedforward r3 (in mm/s^2 or rad/s^2)
+    double position;     // Reference position r₁ (displacement in mm or angle in rad)
+    double velocity;     // Reference velocity r₂ (speed in mm/s or turn rate in rad/s)
+    double acceleration; // Reference acceleration feedforward r₃ (in mm/s² or rad/s²)
     bool done;           // Flag indicating whether trajectory duration has completed
 };
 
@@ -25,7 +28,6 @@ struct QuinticState
 class QuinticProfile
 {
 public:
-    // Default constructor initializing internal state to zero
     QuinticProfile();
 
     // Configures trajectory duration and constraints from distance, max speed, and max acceleration
@@ -49,6 +51,53 @@ private:
     double elapsed_;  // Accumulated execution time (seconds)
 };
 
+// 1D Trapezoidal / Triangular velocity profile with non-zero boundary velocity support
+// for faster long-distance trajectories and continuous motion chaining.
+class TrapezoidalProfile
+{
+public:
+    TrapezoidalProfile();
+
+    // Configures a signed 1D trajectory from 0 to `distance` with speed/accel limits
+    // and optional non-negative boundary speeds along the direction of motion.
+    bool Configure(double distance, double vmax, double amax,
+                   double v_start = 0.0, double v_end = 0.0);
+
+    // Evaluates reference position, velocity, and acceleration at elapsed time t
+    QuinticState Sample(double time) const;
+
+    // Advances internal elapsed time by dt and returns the sampled state
+    QuinticState Update(double dt);
+
+    // Resets internal elapsed time to zero
+    void Reset() { elapsed_ = 0.0; }
+
+    double duration() const { return duration_; }
+    double distance() const { return distance_; }
+    double start_velocity() const { return sign_ * v_start_; }
+    double end_velocity() const { return sign_ * v_end_; }
+    double peak_velocity() const { return sign_ * v_peak_; }
+
+private:
+    double distance_; // Signed total displacement
+    double sign_;     // +1.0 for positive distance, -1.0 for negative
+    double v_start_;  // Non-negative initial speed magnitude
+    double v_end_;    // Non-negative final speed magnitude (clamped to reachable)
+    double v_peak_;   // Non-negative peak speed magnitude
+    double a_acc_;    // Positive acceleration magnitude in ramp-up phase
+    double a_dec_;    // Positive deceleration magnitude in ramp-down phase
+    double t_acc_;    // Duration of acceleration phase (seconds)
+    double t_cruise_; // Duration of constant-velocity cruise phase (seconds)
+    double t_dec_;    // Duration of deceleration phase (seconds)
+    double d_acc_;    // Distance covered during acceleration phase
+    double d_cruise_; // Distance covered during cruise phase
+    double duration_; // Total profile duration (seconds)
+    double elapsed_;  // Accumulated execution time (seconds)
+};
+
+// Alias for callers referencing 1D motion profile generically
+typedef TrapezoidalProfile MotionProfile1D;
+
 // Helper validating whether profile acceleration limits remain within motor voltage capabilities
 bool ValidateQuinticLimits(double amax, double b0, double wc, double max_voltage);
 
@@ -56,16 +105,10 @@ bool ValidateQuinticLimits(double amax, double b0, double wc, double max_voltage
 class QuinticCurve
 {
 public:
-    // Constructor setting deadband percentage and linear/quintic polynomial weights
     QuinticCurve(double deadband_pct = 5.0, double linear_weight = 0.25, double quintic_weight = 0.75);
 
-    // Evaluates shaped percentage from raw joystick deflection in [-100, 100]
     double Calculate(double input_pct) const;
-
-    // Sets deadband threshold percentage
     void SetDeadband(double deadband_pct) { deadband_ = deadband_pct; }
-
-    // Read deadband threshold percentage
     double deadband() const { return deadband_; }
 
 private:
@@ -78,48 +121,29 @@ private:
 class PID
 {
 public:
-    // Constructor initializes PID gains and anti-windup clamp
     PID(double kp = 0.0, double ki = 0.0, double kd = 0.0, double integral_max = 0.0);
 
-    // Updates controller gains online
     void SetGains(double kp, double ki, double kd, double integral_max = 0.0);
-
-    // Computes control output given current tracking error and loop timestep dt
     double Calculate(double error, double dt);
-
-    // Computes control output given reference target and measured feedback
     double Calculate(double target, double measured, double dt);
-
-    // Clears accumulated integral sum and resets derivative history
     void Reset();
-
-    // Checks whether the error has settled within tolerance for the specified duration
     bool IsSettled(double tolerance, double dt, double hold_time_s = 0.1);
 
-    // Read proportional gain
     double kp() const { return kp_; }
-
-    // Read integral gain
     double ki() const { return ki_; }
-
-    // Read derivative gain
     double kd() const { return kd_; }
-
-    // Read current error
     double error() const { return prev_error_; }
-
-    // Read current integral accumulator
     double integral() const { return integral_; }
 
 private:
-    double kp_;           // Proportional gain coefficient
-    double ki_;           // Integral gain coefficient
-    double kd_;           // Derivative gain coefficient
-    double integral_max_; // Anti-windup maximum integral limit clamp
-    double integral_;     // Accumulated discrete integral sum
-    double prev_error_;   // Tracking error from previous update cycle
-    double hold_timer_;   // Accumulated time tracking error has remained within tolerance
-    bool first_run_;      // Initialization flag to avoid derivative kick on first update
+    double kp_;
+    double ki_;
+    double kd_;
+    double integral_max_;
+    double integral_;
+    double prev_error_;
+    double hold_timer_;
+    bool first_run_;
 };
 
 #endif // QUINTIC_H

@@ -1,126 +1,279 @@
-#include "vex.h"     // Include VEX Robotics V5 API
-#include "robot.h"   // Include physical robot hardware definitions and sensor objects
-#include "tuning.h"  // Include consolidated robot tuning parameters
-#include "autons.h"  // Include autonomous routines and selector state
-#include "quintic.h" // Include quintic profile and PID controller classes
-#include "drivetrain.h" // Include shared chassis output layer (quintic arcade)
-#include "ladrc2.h"  // Include LADRC active disturbance rejection controller class
+#include "vex.h"
+#include "robot.h"
+#include "tuning.h"
+#include "autons.h"
+#include "drivetrain.h"
+#include "motion.h"
+#include "subsystems.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 
-using namespace vex; // Expose VEX SDK namespace
+using namespace vex;
 
 // ============================================================================
 // Global System & Control Class Instantiations
 // ============================================================================
 
-// Global VEX Competition manager instance managing field state transitions
-competition Competition;                                           // Field competition manager
+competition Competition;
 
 // ============================================================================
-// Auton Selection (TUNABLE - Line 20)
+// Auton Selection (TUNABLE - Line 27)
 // ============================================================================
-// Set this to choose which autonomous routine runs on field:
 //   0 = Driver Control only (no auton)
 //   1 = Left Side  (LS)
 //   2 = Right Side (RS)  <-- default
 //   3 = Skills
-static const int default_auton_selection = 2;              // <-- CHANGE THIS
+static const int default_auton_selection = 2; // <-- CHANGE THIS
 
-// Cascade lift PID controller instantiated with tuning gains
-PID liftPID(tuning.lift_kp, tuning.lift_ki, tuning.lift_kd, tuning.lift_integral_max); // Cascade lift PID instance
+namespace {
 
-// Drivetrain LADRC controller instance for disturbance rejection tracking
-Ladrc2 dADRC(tuning.drive_wc(), tuning.drive_b0_mm(), tuning.drive_wo(), tuning.drive_max_disturb_mm()); // Drive LADRC instance
+const uint32_t kControllerRadioSpacingMs = 55u;
 
-// Static flag indicating whether the pre-auton mode selection has been permanently locked
-static bool s_mode_locked = false;                                 // Lock flag to permanently disable A/B selector encodings
+// Non-blocking state machine for throttled (≥100 ms / ≥55 ms spaced) Controller
+// desync fault notifications during usercontrol without stalling the drive loop.
+struct DesyncAlertState
+{
+    uint32_t last_tx_ms;
+    uint32_t last_alert_cycle_ms;
+    int step; // 0 = idle, 1 = setCursor sent, 2 = print sent, 3 = clearing line
+    bool fault_shown;
+
+    DesyncAlertState()
+        : last_tx_ms(0u),
+          last_alert_cycle_ms(0u),
+          step(0),
+          fault_shown(false)
+    {
+    }
+};
+
+void update_controller_desync_alert(DesyncAlertState& st, bool has_fault)
+{
+    const uint32_t now_ms = vex::timer::system();
+    if (static_cast<uint32_t>(now_ms - st.last_tx_ms) < 60u) {
+        return;
+    }
+
+    if (has_fault) {
+        if (st.step == 0) {
+            if (!st.fault_shown || static_cast<uint32_t>(now_ms - st.last_alert_cycle_ms) >= 1000u) {
+                Controller.Screen.setCursor(3, 1);
+                st.last_tx_ms = now_ms;
+                st.step = 1;
+            }
+        } else if (st.step == 1) {
+            Controller.Screen.print("LIFT DESYNC! X=CLR ");
+            st.last_tx_ms = now_ms;
+            st.step = 2;
+        } else if (st.step == 2) {
+            Controller.rumble(".");
+            st.last_tx_ms = now_ms;
+            st.last_alert_cycle_ms = now_ms;
+            st.fault_shown = true;
+            st.step = 0;
+        } else {
+            st.step = 0;
+        }
+    } else if (st.fault_shown) {
+        if (st.step != 3) {
+            Controller.Screen.setCursor(3, 1);
+            st.last_tx_ms = now_ms;
+            st.step = 3;
+        } else {
+            Controller.Screen.clearLine(3);
+            st.last_tx_ms = now_ms;
+            st.fault_shown = false;
+            st.step = 0;
+        }
+    }
+}
+
+} // namespace
 
 // ----------------------------------------------------------------------------
 // Pre-Autonomous Initialization
 // ----------------------------------------------------------------------------
-// Calibrates the inertial sensor, zeroes odometry and tracking wheels,
-// then reads `default_auton_selection` (line 20) to set the auton routine:
-//   0 = Driver Control only (no auton)
-//   1 = Left Side  (LS)
-//   2 = Right Side (RS)  <-- default
-//   3 = Skills
-// No controller button interaction required.
-// ----------------------------------------------------------------------------
 void pre_auton()
 {
-    imu.calibrate();                                               // Begin 3-axis inertial sensor calibration
-    timer calib_timer;                                             // Start timer to detect calibration timeout
-    while (imu.isCalibrating()) {                                  // Wait while inertial sensor performs background calibration
-        if (calib_timer.time(sec) > tuning.imu_calib_timeout_s) {  // Check if calibration exceeded timeout threshold
-            g_imu_calibration_failed = true;                       // Flag calibration failure
-            break;                                                 // Abort waiting loop
+    g_imu_calibration_failed = false;
+    if (imu.installed()) {
+        imu.calibrate();
+        timer calib_timer;
+        while (imu.isCalibrating() &&
+               calib_timer.time(sec) < tuning.imu_calib_timeout_s) {
+            wait(20, msec);
         }
-        wait(20, msec);                                            // Yield thread for 20ms
+        if (imu.isCalibrating()) {
+            g_imu_calibration_failed = true;
+        }
     }
 
-    reset_odometry_and_sensors();                                  // Zero tracking wheels, encoders, and odometry pose
-    chassis.CheckMotors();                                         // Warn on Brain screen if any drive motor is unplugged
+    chassis.CheckAllHardware(true);
+    odom_start_task();
+    subsystems_init();
+    subsystems_set_enabled(false);
+    subsystems_start();
+    reset_robot_state();
 
-    // Set autonomous routine based on compile-time tunable at line 20
+    if (g_imu_calibration_failed) {
+        Brain.Screen.setPenColor(color(255, 80, 80));
+        Brain.Screen.printAt(10, 210, "WARNING: IMU CALIBRATION FAILED!");
+    }
+
+    const char* auton_label = "Auton: Right Side  ";
     switch (default_auton_selection) {
+        case 0:
+            g_selected_auton = AutonSelection::None;
+            auton_label = "Auton: Driver Only ";
+            break;
         case 1:
             g_selected_auton = AutonSelection::LeftSide;
-            Controller.Screen.print("Auton: Left Side   ");
+            auton_label = "Auton: Left Side   ";
             break;
         case 2:
             g_selected_auton = AutonSelection::RightSide;
-            Controller.Screen.print("Auton: Right Side  ");
+            auton_label = "Auton: Right Side  ";
             break;
         case 3:
             g_selected_auton = AutonSelection::Skills;
-            Controller.Screen.print("Auton: Skills      ");
+            auton_label = "Auton: Skills      ";
             break;
         default:
-            g_selected_auton = AutonSelection::RightSide;          // Fallback to Right Side
-            Controller.Screen.print("Auton: Driver Only ");
+            g_selected_auton = AutonSelection::RightSide;
+            auton_label = "Auton: Right Side  ";
             break;
     }
 
-    s_mode_locked = true;
-    Controller.rumble("-");                                        // Single rumble to confirm ready
-}
+    // Space every Controller screen/rumble radio transaction by ≥ 55 ms
+    wait(kControllerRadioSpacingMs, msec);
+    Controller.Screen.clearScreen();
+    wait(kControllerRadioSpacingMs, msec);
+    Controller.Screen.setCursor(1, 1);
+    wait(kControllerRadioSpacingMs, msec);
+    Controller.Screen.print("%s", auton_label);
+    wait(kControllerRadioSpacingMs, msec);
 
+    if (g_imu_calibration_failed) {
+        Controller.Screen.setCursor(2, 1);
+        wait(kControllerRadioSpacingMs, msec);
+        Controller.Screen.print("IMU CALIB FAILED!  ");
+        wait(kControllerRadioSpacingMs, msec);
+        Controller.rumble("...");
+    } else {
+        Controller.rumble("-");
+    }
+}
 
 // ----------------------------------------------------------------------------
 // Driver Control Function (User Control)
 // ----------------------------------------------------------------------------
-// Executes live manual driving using quintic curve joystick mapping,
-// cascade lift control, and claw clamp toggling.
-// ----------------------------------------------------------------------------
 void usercontrol()
 {
-    while (true) {                                                 // Continuous driver control loop
-        const double fwd_raw = Controller.Axis3.position(percent); // Read raw throttle input from left stick Axis 3
-        const double turn_raw = Controller.Axis1.position(percent);// Read raw steering input from right stick Axis 1
+    motion_cancel();
+    subsystems_set_enabled(true);
+    chassis.ResetSlew();
 
-        chassis.Arcade(fwd_raw, turn_raw);                         // Quintic-shaped arcade drive on both sides
+    bool prev_btn_a = Controller.ButtonA.pressing();
+    bool prev_btn_b = Controller.ButtonB.pressing();
+    bool prev_btn_y = Controller.ButtonY.pressing();
+    bool prev_btn_x = Controller.ButtonX.pressing();
+    bool prev_btn_up = Controller.ButtonUp.pressing();
+    bool prev_btn_right = Controller.ButtonRight.pressing();
+    bool prev_btn_left = Controller.ButtonLeft.pressing();
+    bool prev_btn_down = Controller.ButtonDown.pressing();
 
-        if (Controller.ButtonR1.pressing()) {                      // Button R1 pressed: raise cascade lift
-            lift_left.spin(forward, tuning.max_voltage, volt);     // Spin left lift motor upward at max voltage
-            lift_right.spin(forward, tuning.max_voltage, volt);    // Spin right lift motor upward at max voltage
-            liftPID.Reset();                                       // Reset lift PID accumulator
-        } else if (Controller.ButtonR2.pressing()) {               // Button R2 pressed: lower cascade lift
-            lift_left.spin(reverse, tuning.max_voltage, volt);     // Spin left lift motor downward at max voltage
-            lift_right.spin(reverse, tuning.max_voltage, volt);    // Spin right lift motor downward at max voltage
-            liftPID.Reset();                                       // Reset lift PID accumulator
-        } else {                                                   // Neither lift button pressed: hold position
-            lift_left.stop(hold);                                  // Hold left lift motor position with active brake
-            lift_right.stop(hold);                                 // Hold right lift motor position with active brake
+    DesyncAlertState desync_alert;
+    timer loop_timer;
+    double prev_t = loop_timer.time(sec);
+
+    while (true) {
+        const double now_t = loop_timer.time(sec);
+        double dt = now_t - prev_t;
+        prev_t = now_t;
+        if (!std::isfinite(dt) || dt < 0.005) {
+            dt = 0.010;
+        } else if (dt > 0.050) {
+            dt = 0.050;
         }
 
-        if (Controller.ButtonL1.pressing()) {                      // Button L1 pressed: clamp claw
-            claw.spin(forward, tuning.claw_close_power_pct, percent); // Power claw motor closed
-        } else if (Controller.ButtonL2.pressing()) {               // Button L2 pressed: open claw
-            claw.spin(reverse, -tuning.claw_open_power_pct, percent); // Power claw motor open (negate to get positive value)
-        } else {                                                   // Neither claw button pressed: brake claw
-            claw.stop(brake);                                      // Brake claw motor to maintain grip
+        // 1. Drivetrain: anti-tip height-scaled arcade/curvature
+        const double fwd_raw = Controller.Axis3.position(percent);
+        const double turn_raw = Controller.Axis1.position(percent);
+        const double lift_h = lift_normalized_height();
+        chassis.Arcade(fwd_raw, turn_raw, dt, lift_h);
+
+        // 2. Rising-edge driver mode, pneumatic clamp toggle & fault-clear buttons
+        const bool btn_a = Controller.ButtonA.pressing();
+        const bool btn_b = Controller.ButtonB.pressing();
+        const bool btn_y = Controller.ButtonY.pressing();
+        const bool btn_x = Controller.ButtonX.pressing();
+        if (btn_a && !prev_btn_a) {
+            clamp_toggle();
+        }
+        if (btn_b && !prev_btn_b) {
+            chassis.SetHoldMode(!chassis.IsHoldMode());
+        }
+        if (btn_y && !prev_btn_y) {
+            chassis.SetCurvatureDrive(!chassis.IsCurvatureDrive());
+        }
+        if (btn_x && !prev_btn_x) {
+            lift_clear_fault();
+        }
+        prev_btn_a = btn_a;
+        prev_btn_b = btn_b;
+        prev_btn_y = btn_y;
+        prev_btn_x = btn_x;
+
+        // 3. Physics-Modeled ADRC Cascade Lift (2x 18:1 + Rotation):
+        //    Presets (D-pad) + Manual override (R1/R2)
+        const bool btn_up = Controller.ButtonUp.pressing();
+        const bool btn_right = Controller.ButtonRight.pressing();
+        const bool btn_left = Controller.ButtonLeft.pressing();
+        const bool btn_down = Controller.ButtonDown.pressing();
+
+        bool preset_triggered = false;
+        if (btn_up && !prev_btn_up) {
+            lift_to(LiftPreset::High);
+            preset_triggered = true;
+        } else if (btn_right && !prev_btn_right) {
+            lift_to(LiftPreset::Mid);
+            preset_triggered = true;
+        } else if (btn_left && !prev_btn_left) {
+            lift_to(LiftPreset::Low);
+            preset_triggered = true;
+        } else if (btn_down && !prev_btn_down) {
+            lift_to(LiftPreset::Stow);
+            preset_triggered = true;
+        }
+        prev_btn_up = btn_up;
+        prev_btn_right = btn_right;
+        prev_btn_left = btn_left;
+        prev_btn_down = btn_down;
+
+        const double lift_manual_v = tuning.max_voltage;
+        if (Controller.ButtonR1.pressing()) {
+            lift_manual_voltage(lift_manual_v);
+        } else if (Controller.ButtonR2.pressing()) {
+            lift_manual_voltage(-lift_manual_v);
+        } else if (!preset_triggered && lift_state() == LiftState::Manual) {
+            lift_stop_hold();
         }
 
-        wait(20, msec);                                            // Yield execution for 20ms per driver loop cycle
+        // 4. ADRC Chainbar (1x 18:1 + Rotation): L1 up / L2 down, release holds angle
+        const double cb_manual_v = tuning.chainbar_manual_voltage;
+        if (Controller.ButtonL1.pressing()) {
+            chainbar_manual_voltage(cb_manual_v);
+        } else if (Controller.ButtonL2.pressing()) {
+            chainbar_manual_voltage(-cb_manual_v);
+        } else if (chainbar_state() == ChainbarState::Manual) {
+            chainbar_stop_hold();
+        }
+
+        // 5. Non-blocking throttled Controller alert on cascade lift desync fault
+        update_controller_desync_alert(desync_alert, lift_has_desync_fault());
+
+        wait(10, msec);
     }
 }
 
@@ -129,14 +282,24 @@ void usercontrol()
 // ----------------------------------------------------------------------------
 int main()
 {
-    Competition.autonomous(autonomous);                            // Register autonomous callback with competition engine
-    Competition.drivercontrol(usercontrol);                        // Register driver control callback with competition engine
+    Competition.autonomous(autonomous);
+    Competition.drivercontrol(usercontrol);
 
-    pre_auton();                                                   // Execute pre-auton sensor calibration and A/B selection
+    pre_auton();
 
-    while (true) {                                                 // Keep main thread alive
-        wait(100, msec);                                           // Sleep 100ms between background heartbeats
+    while (true) {
+        // Safely disable background subsystems & cancel async motions whenever the
+        // VEX Field Controller puts the robot in Disabled state (prevents ESO windup)
+        if (!Competition.isEnabled()) {
+            if (subsystems_is_enabled()) {
+                subsystems_set_enabled(false);
+            }
+            if (motion_is_running()) {
+                motion_cancel();
+            }
+        }
+        wait(20, msec);
     }
 
-    return 0;                                                      // Program termination return code
+    return 0;
 }

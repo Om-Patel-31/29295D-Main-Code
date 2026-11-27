@@ -1,14 +1,14 @@
 #ifndef ROBOT_H
 #define ROBOT_H
 
-#include "vex.h"     // Include VEX Robotics V5 API
+#include "vex.h"      // Include VEX Robotics V5 API
 #include "odometry.h" // Include Odometry class definition
 
 // ============================================================================
 // Robot Hardware Declarations Header
 // ============================================================================
-// Provides extern declarations for all physical motors, sensors, and controllers
-// configured in robot.cpp.
+// Provides extern declarations for all physical motors, pneumatics, sensors,
+// and controllers configured in robot.cpp.
 
 // V5 Brain instance
 extern vex::brain Brain;
@@ -16,26 +16,24 @@ extern vex::brain Brain;
 // Primary handheld controller instance
 extern vex::controller Controller;
 
-// Drivetrain motors
+// Drivetrain motors (4x 6:1)
 extern vex::motor left_front;  // Front-left chassis motor
 extern vex::motor left_rear;   // Rear-left chassis motor
 extern vex::motor right_front; // Front-right chassis motor
 extern vex::motor right_rear;  // Rear-right chassis motor
 
-// Manipulator motors
+// Manipulator motors (2x 18:1 cascade, 1x 18:1 chainbar)
 extern vex::motor lift_left;   // Left cascade lift motor
 extern vex::motor lift_right;  // Right cascade lift motor
-extern vex::motor claw;        // Mobile goal / game piece claw motor
+extern vex::motor chainbar;    // Chainbar motor
 
-// Tracking wheel rotation sensors
-extern vex::rotation tracking_parallel; // Parallel forward tracking wheel
-extern vex::rotation tracking_perp;     // Perpendicular lateral tracking wheel
+// Pneumatics (single solenoid -> double-acting stack clamp piston)
+extern vex::digital_out clamp_solenoid;
 
-// AI Vision sensor
-extern vex::aivision vision_sensor;     // AI Vision sensor
-
-// V5 3-Axis Inertial Sensor (IMU)
-extern vex::inertial imu;               // Inertial gyroscope sensor
+// Sensors (1x drivetrain IMU, 2x rotation sensors)
+extern vex::inertial imu;               // Drivetrain V5 3-Axis Inertial Sensor
+extern vex::rotation cascade_rotation;  // Cascade lift rotation sensor
+extern vex::rotation chainbar_rotation; // Chainbar rotation sensor
 
 // Global odometry tracking instance
 extern Odometry g_odometry;             // Odometry pose estimator
@@ -49,4 +47,3 @@ double average_left_mm();       // Average linear distance of left wheels (milli
 double average_right_mm();      // Average linear distance of right wheels (millimeters)
 
 #endif // ROBOT_H
-

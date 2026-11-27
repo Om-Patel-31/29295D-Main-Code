@@ -21,9 +21,9 @@ The longitudinal input `u` is the commanded longitudinal voltage. For heading,
 `u` is the heading-channel voltage `U_turn`. The mixer applies
 `V_L = U_long + U_turn` and `V_R = U_long - U_turn`, so a positive `U_turn` turns clockwise (matching V5 inertial rotation).
 
-Store the measured positive gains in `include/config.h`:
-- `drive_b0_in_s2_per_v`
-- `turn_b0_deg_s2_per_v`
+Store the measured positive gains in `src/tuning.cpp`:
+- `drive_b0`
+- `turn_b0`
 
 ## Autonomous Motion Commands
 
@@ -35,11 +35,38 @@ Autonomous routines live in `src/autons.cpp`. All distances are in **inches** an
 
 All commands block until settled and return `false` on fault/timeout.
 
+## Lift gravity-rejection LADRC
+
+The lift uses a first-order LADRC hold loop instead of PID. Tune these values in
+`src/tuning.cpp`:
+
+- `lift_b0_deg_s_per_v` — measured lift speed authority per volt.
+- `lift_settle_time_s` — position-loop response target.
+- `lift_wo_ratio` — ESO bandwidth ratio.
+- `lift_max_gravity` — disturbance-estimate safety clamp.
+- `lift_max_voltage` — automatic hold output limit.
+- `lift_research_step_deg` — step size for autonomous research test 7.
+
+Driver buttons still provide manual full-voltage movement. When released, the
+controller captures the current position and rejects the estimated constant
+gravity load without integral windup.
+
+## Autonomous research runs
+
+Change `default_auton_selection` in `src/main.cpp`:
+
+- `4` — straight-drive response
+- `5` — turn response
+- `6` — curved-path response
+- `7` — lift gravity-rejection step
+
+Each run writes a new `research_NNN.csv` file to the SD card.
+
 ## Bandwidth & Settling Time
 
-In `include/config.h`, set desired loop settling times directly:
-- `drive_response_time_s` (e.g. 1.0 s)
-- `turn_response_time_s` (e.g. 1.0 s)
+In `src/tuning.cpp`, set desired loop settling times directly:
+- `drive_settle_time` (e.g. 1.0 s)
+- `turn_settle_time` (e.g. 1.0 s)
 
 Internal closed-loop bandwidths are derived automatically: `w_c = 4 / response_time`.
 The S-curve startup check requires positive finite `b0`, headroom

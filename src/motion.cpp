@@ -1,345 +1,401 @@
-#include "motion.h"  // Include autonomous motion engine and DriveController declarations
-#include "drivetrain.h" // Include shared chassis output layer
-#include "robot.h"   // Include robot hardware extern declarations and measurement helpers
-#include "tuning.h"  // Include centralized tuning configuration parameters
-#include "ladrc2.h"  // Include LADRC controller and ESO observer
-#include "odometry.h"// Include Odometry and measurement structures
-#include "quintic.h" // Include QuinticProfile and Quintic limits
-#include "vex.h"     // Include VEX V5 Robotics library API
-#include "telemetry.h" // Include CSV telemetry logger
-#include <algorithm> // Include std::min, std::max, std::fabs
-#include <cmath>     // Include mathematical functions for trigonometry
+#include "motion.h"
+#include "drivetrain.h"
+#include "robot.h"
+#include "subsystems.h"
+#include "telemetry.h"
+#include "tuning.h"
+#include "vex.h"
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <string>
 
-using namespace vex; // Expose VEX SDK classes and enums
-
-namespace {          // Anonymous namespace for internal path tracking helpers
-// Computes safe available battery voltage, clamping to configured max limit
-double AvailableDriveVoltage(double supply_voltage)
-{
-    if (!std::isfinite(supply_voltage) || supply_voltage <= 0.0) { // Check if battery voltage reading is valid
-        return tuning.max_voltage;                                // Default to safe maximum system voltage
-    }
-    return std::min(tuning.max_voltage, supply_voltage);          // Clamp supply voltage to upper system limit
-}
-
-// Measures traveled distance along the Bezier path with unbounded tangential extrapolation
-double MeasurePathDistance(const BezierPath& path, const Point2& point)
-{
-    const double s = path.ProjectDistance(point);                 // Find nearest equidistant sample distance
-    const Point2 nearest = path.PointAt(s);                       // Evaluate path coordinate at sampled distance
-    const double heading = path.HeadingAt(s);                     // Evaluate tangent heading at sampled distance
-    const double along = (point.x - nearest.x) * std::cos(heading) + // Project residual offset onto tangent unit vector
-                         (point.y - nearest.y) * std::sin(heading);
-    const double spacing = path.length() / BezierPath::samples;   // Sample discretization spacing
-    const double lo = s <= 0.0 ? -1e9 : -spacing;                 // Allow negative extrapolation past path start
-    const double hi = s >= path.length() ? 1e9 : spacing;         // Allow positive extrapolation past path end
-    return s + std::max(lo, std::min(hi, along));                 // Return refined continuous distance
-}
-} // namespace
-
-// Wraps an angle to the closest continuous branch near a reference heading to eliminate +/-180 wrap discontinuities
-double WrapToNear(double angle, double reference)
-{
-    const double pi = 3.14159265358979323846;                     // Ratio of circumference to diameter
-    return reference + std::remainder(angle - reference, 2.0 * pi); // Select nearest equivalent modular angle
-}
-
-// Default constructor initializing longitudinal and heading LADRC from tuning parameters
-DriveController::DriveController()
-    : path_(),                                                    // Initialize blank path geometry
-      profile_(),                                                 // Initialize blank quintic profile
-      longitudinal_(tuning.drive_wc(), tuning.drive_b0_mm(),      // Configure linear LADRC bandwidth and plant gain
-                    tuning.drive_wo(), tuning.drive_max_disturb_mm()), // Configure linear ESO bandwidth and disturbance clamp
-      heading_(tuning.turn_wc(), tuning.turn_b0_rad(),            // Configure angular LADRC bandwidth and plant gain
-               tuning.turn_wo(), tuning.turn_max_disturb_rad()),  // Configure angular ESO bandwidth and disturbance clamp
-      elapsed_(0.0),                                              // Clear elapsed trajectory timer
-      hold_time_(0.0),                                            // Clear settle hold timer
-      settle_speed_(-1.0),                                        // Default linear settle speed threshold disabled
-      settle_turn_rate_(-1.0),                                    // Default angular settle rate threshold disabled
-      active_(false),                                             // Mark controller as initially inactive
-      faulted_(false)                                             // Mark controller as not faulted
-{                                                                 // Constructor body
-}                                                                 // End constructor
-
-// Custom constructor allowing explicit override of controller bandwidths and gains
-DriveController::DriveController(double lwc, double lb0, double hwc, double hb0)
-    : path_(),                                                    // Initialize blank path geometry
-      profile_(),                                                 // Initialize blank quintic profile
-      longitudinal_(lwc, lb0, lwc * tuning.drive_wo_ratio,        // Configure linear LADRC with explicit parameters
-                    tuning.drive_max_disturb_mm()),               // Set linear disturbance clamp
-      heading_(hwc, hb0, hwc * tuning.turn_wo_ratio,              // Configure angular LADRC with explicit parameters
-               tuning.turn_max_disturb_rad()),                    // Set angular disturbance clamp
-      elapsed_(0.0),                                              // Clear elapsed trajectory timer
-      hold_time_(0.0),                                            // Clear settle hold timer
-      settle_speed_(-1.0),                                        // Default linear settle speed threshold disabled
-      settle_turn_rate_(-1.0),                                    // Default angular settle rate threshold disabled
-      active_(false),                                             // Mark controller as initially inactive
-      faulted_(false)                                             // Mark controller as not faulted
-{                                                                 // Constructor body
-}                                                                 // End constructor
-
-// Configures optional velocity thresholds required to declare motion settled
-void DriveController::SetSettleSpeeds(double speed, double turn_rate)
-{
-    settle_speed_ = speed;                                        // Store linear velocity settle threshold (mm/s)
-    settle_turn_rate_ = turn_rate;                                // Store angular rate settle threshold (rad/s)
-}
-
-// Begins execution of a new Bezier path trajectory using a quintic minimum-jerk profile
-bool DriveController::StartPath(const BezierPath& path, const Pose2& measured,
-                                double vmax, double amax)
-{
-    active_ = false;                                              // Reset active status prior to validation
-    faulted_ = false;                                             // Clear any previous fault flag
-    if (!path.valid() ||                                          // Verify path geometry is mathematically valid
-        !ValidateQuinticLimits(amax, longitudinal_.input_gain(),  // Validate profile acceleration against motor capability
-                               longitudinal_.bandwidth(), tuning.max_voltage))
-        return false;                                             // Reject invalid path or limits
-
-    path_ = path;                                                 // Store valid target path
-    const double kappa = path_.max_curvature();                   // Extract maximum curvature along the path
-    const double curvature_limit = kappa > 0.0                    // Compute centripetal lateral acceleration speed limit: v = sqrt(a_lat / kappa)
-        ? std::sqrt(tuning.lateral_accel_max_mm() / kappa)
-        : vmax;
-    const double effective_vmax = std::min(vmax, curvature_limit);// Clamp maximum velocity to preserve lateral traction
-    active_ = profile_.Configure(path_.length(), effective_vmax, amax); // Generate quintic minimum-jerk profile
-    elapsed_ = 0.0;                                               // Reset elapsed motion timer
-    hold_time_ = 0.0;                                             // Reset settle tolerance timer
-    const double projected = path_.ProjectDistance({measured.x, measured.y}); // Find initial distance projection
-    const double s0 = std::max(0.0, std::min(path_.length(), projected)); // Clamp initial distance to path bounds
-    const double heading_reference = path_.HeadingAt(s0);          // Look up path tangent heading at starting point
-    longitudinal_.Reset(s0, 0.0);                                 // Reset linear ESO to current starting displacement
-    heading_.Reset(WrapToNear(measured.heading, heading_reference), 0.0); // Reset angular ESO to starting heading
-    longitudinal_.SetAppliedInput(0.0);                           // Clear applied linear voltage
-    heading_.SetAppliedInput(0.0);                                // Clear applied angular voltage
-    return active_;                                               // Return true if trajectory started successfully
-}
-
-// Resets controller state and resets observer to specified robot pose
-void DriveController::Reset(const Pose2& p)
-{
-    longitudinal_.Reset(0.0, 0.0);                                // Reset linear observer state to zero
-    heading_.Reset(p.heading, 0.0);                               // Reset angular observer state to current heading
-    longitudinal_.SetAppliedInput(0.0);                           // Clear previous applied linear voltage
-    heading_.SetAppliedInput(0.0);                                // Clear previous applied angular voltage
-    elapsed_ = 0.0;                                               // Clear elapsed motion timer
-    hold_time_ = 0.0;                                             // Clear settle hold timer
-    active_ = false;                                              // Mark trajectory inactive
-    faulted_ = false;                                             // Clear fault state
-}
-
-// Executes one discrete control cycle, returning left and right drive wheel motor voltages
-DriveVoltages DriveController::Update(double dt, const Pose2& measured, double supply_voltage)
-{
-    if (!active_) return {0.0, 0.0};                              // If trajectory is inactive, output zero volts
-    const bool profile_done = elapsed_ >= profile_.duration();    // Check if theoretical trajectory profile is completed
-    const double final_heading = path_.HeadingAt(path_.length()); // Target heading at path end point
-    QuinticState ref = profile_done                               // Sample reference trajectory state or hold final state
-        ? QuinticState{path_.length(), 0.0, 0.0, true}
-        : profile_.Sample(elapsed_);
-    double measured_s = MeasurePathDistance(path_, {measured.x, measured.y}); // Measure traveled distance along path
-    double theta = path_.HeadingAt(ref.position);                 // Reference heading angle along path tangent
-    double omega = ref.velocity * path_.CurvatureAt(ref.position);// Reference angular velocity from path curvature
-
-    if (!profile_done) {                                          // Apply cross-track steering correction while cruising
-        const double s_near = std::max(0.0, std::min(path_.length(), measured_s)); // Find nearest path distance
-        const Point2 closest = path_.PointAt(s_near);             // Find nearest point coordinates on curve
-        const double h_near = path_.HeadingAt(s_near);            // Tangent direction at nearest point
-        const double e = -(measured.x - closest.x) * std::sin(h_near) + // Compute perpendicular cross-track error
-                          (measured.y - closest.y) * std::cos(h_near);
-        const double fade = std::min(1.0, std::fabs(ref.velocity) / 50.0); // Fade steering correction to 0 at low velocities
-        const double raw_correction = tuning.cross_track_gain_rad_per_mm() * e; // Compute proportional heading correction
-        const double max_corr = tuning.cross_track_max_rad();     // Maximum allowed cross-track heading correction clamp
-        const double correction = std::max(-max_corr, std::min(max_corr, raw_correction)); // Clamp steering correction
-        theta -= fade * correction;                               // Adjust heading reference toward path centerline
-    }
-
-    double u_long = longitudinal_.Update(dt, measured_s, ref.position, ref.velocity, ref.acceleration); // Update linear LADRC
-    const double measured_heading = WrapToNear(measured.heading, theta); // Wrap measured heading to avoid 360 wrap
-    double u_turn = heading_.Update(dt, measured_heading, theta, omega, 0.0); // Update heading LADRC
-    if (!longitudinal_.valid() || !heading_.valid()) {            // Detect numerical failure in LADRC loops
-        faulted_ = true;                                          // Mark controller as faulted
-        active_ = false;                                          // Halt path execution
-        return {0.0, 0.0};                                        // Return safe zero voltage command
-    }
-
-    if (profile_done) {                                           // Trajectory profile has reached destination
-        const double position_error = std::fabs(path_.length() - measured_s); // Measure linear distance error
-        const double heading_error = std::fabs(                   // Measure angular heading error
-            WrapToNear(measured.heading, final_heading) - final_heading);
-        const bool slow =                                         // Verify robot has decelerated below settle speed thresholds
-            (settle_speed_ < 0.0 ||
-             std::fabs(longitudinal_.velocity_estimate()) <= settle_speed_) &&
-            (settle_turn_rate_ < 0.0 ||
-             std::fabs(heading_.velocity_estimate()) <= settle_turn_rate_);
-        if (position_error <= tuning.drive_tolerance_mm() &&      // Verify robot is within linear tolerance
-            heading_error <= tuning.turn_tolerance_rad() && slow) { // Verify robot is within angular tolerance and stopped
-            hold_time_ += dt;                                     // Accumulate settled hold duration
-        } else {
-            hold_time_ = 0.0;                                     // Reset settle timer if robot was knocked off target
-        }
-        if (hold_time_ >= tuning.settle_hold_time_s) {             // Confirm robot remained stable for required hold time
-            active_ = false;                                      // Motion complete: terminate active tracking
-        }
-
-        // NOTE: We no longer call stop_drive() here - the LADRC controller
-        // naturally decelerates to zero at the end of each trajectory.
-        // The caller (drive/turn/bdrive) is responsible for braking if needed.
-        // Removing stop_drive() from here enables smooth chaining without stepping.
-    }
-
-    const double voltage_limit = AvailableDriveVoltage(supply_voltage); // Determine maximum available battery voltage
-    const double left_request = u_long + u_turn;                  // Mix linear and turn voltage requests for left side
-    const double right_request = u_long - u_turn;                 // Mix linear and turn voltage requests for right side
-    const double peak = std::max(std::fabs(left_request), std::fabs(right_request)); // Find maximum requested motor command
-    const bool saturated = peak > voltage_limit;                  // Detect if requested voltage exceeds available supply
-    const double scale = saturated ? voltage_limit / peak : 1.0;  // Scale both sides proportionally to preserve turn radius
-    const double left = left_request * scale;                     // Scaled left motor voltage
-    const double right = right_request * scale;                   // Scaled right motor voltage
-    longitudinal_.SetAppliedInput(0.5 * (left + right));          // Feed back actual common-mode voltage to linear ESO
-    heading_.SetAppliedInput(0.5 * (left - right));               // Feed back actual differential voltage to heading ESO
-    if (!profile_done && !saturated) elapsed_ += dt;              // Advance profile time only when actuators are not saturated
-    return {left, right};                                         // Return final drive motor voltages
-}
-
-// ============================================================================
-// Hardware Autonomous Driving Implementation Helpers
-// ============================================================================
+using namespace vex;
 
 namespace {
-const double kPi = 3.14159265358979323846;                         // Mathematical constant pi
-const double kDegToRad = kPi / 180.0;                              // Conversion factor from degrees to radians
-const double kMmPerIn = 25.4;                                      // Conversion factor from inches to millimeters
 
-// Actively stops all 4 drivetrain motors using brake mode to prevent coasting
+const double kPi = 3.14159265358979323846;
+const double kDegToRad = kPi / 180.0;
+const double kMmPerIn = 25.4;
+
+const uint32_t kOdomLoopPeriodMs = 10;
+const double kMinDtSec = 0.002;
+const double kMaxDtSec = 0.050;
+
+double ClampDouble(double v, double lo, double hi)
+{
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+class ScopedMutex
+{
+public:
+    explicit ScopedMutex(vex::mutex& m) : mutex_(m) { mutex_.lock(); }
+    ~ScopedMutex() { mutex_.unlock(); }
+private:
+    ScopedMutex(const ScopedMutex&);
+    ScopedMutex& operator=(const ScopedMutex&);
+    vex::mutex& mutex_;
+};
+
+// ============================================================================
+// Persistent Global Odometry & Optional DSR / MCL Localization State
+// ============================================================================
+
+vex::mutex g_odom_mutex;
+std::atomic<bool> g_odom_running(false);
+std::atomic<bool> g_odom_stop_req(false);
+std::atomic<bool> g_odom_task_exited(true);
+vex::task g_odom_task;
+
+// File-scope static storage (≈22 KB in BSS, never on small V5 task stacks)
+MonteCarloLocalizer g_mcl_localizer;
+DistanceSensorMount g_distance_mounts[kMaxDistanceSensors] = {
+    {0.0, 0.0, 0.0, false},
+    {0.0, 0.0, 0.0, false},
+    {0.0, 0.0, 0.0, false},
+    {0.0, 0.0, 0.0, false}
+};
+Pose2 g_mcl_prev_odom = {0.0, 0.0, 0.0};
+
+// ============================================================================
+// Async Motion Runner & Progress Tracking State
+// ============================================================================
+
+enum class AsyncMotionType
+{
+    None = 0,
+    Drive,
+    Turn,
+    BezierDrive,
+    MoveToPoint,
+    MoveToPose
+};
+
+struct AsyncMotionJob
+{
+    AsyncMotionType type;
+    double a; // distance_in / angle_deg / forward_in / x_in
+    double b; // speed_pct / right_in / y_in
+    double c; // timeout_s / end_heading_deg / target_heading_deg
+    double d; // early_exit / lead
+    double e; // v_start_in_s / max_vel_in_s
+    double f; // v_end_in_s / early_exit_in
+    double g; // timeout_s / v_start_in_s
+    double h; // v_end_in_s (for BezierDrive)
+    bool flag; // reversed
+
+    AsyncMotionJob()
+        : type(AsyncMotionType::None),
+          a(0.0), b(0.0), c(0.0), d(0.0), e(0.0), f(0.0), g(0.0), h(0.0),
+          flag(false)
+    {
+    }
+};
+
+vex::mutex g_async_mutex;
+vex::mutex g_progress_mutex;
+AsyncMotionJob g_async_job;
+vex::task g_async_task;
+
+std::atomic<bool> g_motion_running(false);
+std::atomic<bool> g_motion_cancel_req(false);
+std::atomic<bool> g_async_task_active(false);
+std::atomic<bool> g_async_task_exited(true);
+
+double g_motion_traveled_in = 0.0;
+double g_motion_remaining_in = 0.0;
+
+void set_motion_progress(double traveled_in, double remaining_in)
+{
+    ScopedMutex lock(g_progress_mutex);
+    g_motion_traveled_in = std::isfinite(traveled_in) ? std::max(0.0, traveled_in) : 0.0;
+    g_motion_remaining_in = std::isfinite(remaining_in) ? std::max(0.0, remaining_in) : 0.0;
+}
+
+class ScopedBlockingMotionGuard
+{
+public:
+    ScopedBlockingMotionGuard()
+    {
+        g_motion_running.store(true);
+    }
+    ~ScopedBlockingMotionGuard()
+    {
+        g_motion_running.store(false);
+    }
+private:
+    ScopedBlockingMotionGuard(const ScopedBlockingMotionGuard&);
+    ScopedBlockingMotionGuard& operator=(const ScopedBlockingMotionGuard&);
+};
+
+// ============================================================================
+// Hardware & Sensor Helpers
+// ============================================================================
+
 void stop_drive()
 {
-    chassis.Stop(coast);                                           // Brake both sides through the shared output layer
+    chassis.Stop(brake);
 }
 
-// Commands voltages to left and right drivetrain sides
 void set_drive(double left_volts, double right_volts)
 {
-    chassis.SetVoltage(left_volts, right_volts);                   // Both sides through the shared output layer
+    chassis.SetVoltage(left_volts, right_volts);
 }
 
-// Halts drivetrain and displays diagnostic failure notice on V5 Brain screen
+// Halts drivetrain and displays failure on Brain and Controller screens
+// with ≥ 50 ms spacing between every Controller radio packet.
 void show_failure(const char* message)
 {
-    stop_drive();                                                  // Halt motors immediately
-    Brain.Screen.clearScreen();                                    // Clear Brain screen
-    Brain.Screen.setPenColor(color(255, 100, 100));                // Set warning text color
-    Brain.Screen.printAt(20, 120, message);                        // Print failure message at coordinate (20, 120)
+    stop_drive();
+    Brain.Screen.clearScreen();
+    Brain.Screen.setPenColor(color(255, 100, 100));
+    Brain.Screen.printAt(20, 120, message);
+
+    Controller.Screen.setCursor(3, 1);
+    wait(55, msec);
+    Controller.Screen.clearLine(3);
+    wait(55, msec);
+    Controller.Screen.print("%s", message);
+    wait(55, msec);
+    Controller.rumble("..");
 }
 
-// Normalizes speed percentage input into a scaling fraction bounded in [0.01, 1.0]
 double speed_scale(double speed_pct)
 {
-    if (!std::isfinite(speed_pct)) return 1.0;                     // Default to 100% on invalid input
-    return std::max(0.01, std::min(1.0, speed_pct / 100.0));       // Clamp speed factor between 1% and 100%
+    if (!std::isfinite(speed_pct)) return 1.0;
+    return ClampDouble(speed_pct / 100.0, 0.01, 1.0);
 }
 
-// Reads available battery voltage, capped at the configured maximum system voltage
 double available_voltage()
 {
-    const double battery = Brain.Battery.voltage(volt);            // Query V5 Brain battery voltage
-    if (!std::isfinite(battery) || battery <= 0.0) {               // Check if battery reading is invalid
-        return tuning.max_voltage;                                 // Fall back to configured voltage limit
+    const double battery = Brain.Battery.voltage(volt);
+    if (!std::isfinite(battery) || battery <= 0.0) {
+        return tuning.max_voltage;
     }
-    return std::min(tuning.max_voltage, battery);                  // Return the smaller of supply or voltage limit
+    return std::min(tuning.max_voltage, battery);
 }
 
-// Reads continuous, unbounded inertial rotation converted to clockwise-positive radians
+double imu_scale()
+{
+    if (std::isfinite(tuning.imu_scale_factor) && tuning.imu_scale_factor > 0.0) {
+        return tuning.imu_scale_factor;
+    }
+    return 1.0;
+}
+
+// Reads continuous heading in clockwise-positive radians with empirical IMU scale factor,
+// falling back to differential wheel encoders if IMU is unavailable or calibrating.
 double imu_heading_rad()
 {
-    return imu.rotation(degrees) * kDegToRad;                      // Multiply degrees by deg-to-rad factor
+    if (imu.installed() && !imu.isCalibrating()) {
+        const double raw_deg = imu.rotation(degrees);
+        if (std::isfinite(raw_deg)) {
+            return raw_deg * imu_scale() * kDegToRad;
+        }
+    }
+    return (average_left_mm() - average_right_mm()) / std::max(1.0, tuning.track_width_mm());
 }
 
-// Gathers current sensor readings into an OdometryMeasurement packet in SI units (mm, rad)
+// Reads inertial angular velocity in rad/s with IMU scale factor, returning 0.0 if unavailable.
+double imu_rate_rad_s()
+{
+    if (imu.installed() && !imu.isCalibrating()) {
+        const double raw_dps = imu.gyroRate(zaxis, dps);
+        if (std::isfinite(raw_dps)) {
+            return raw_dps * imu_scale() * kDegToRad;
+        }
+    }
+    return 0.0;
+}
+
+// Gathers current sensor readings into an OdometryMeasurement packet (mm, rad).
+// Robot uses 4x drivetrain 6:1 motor encoders + drivetrain IMU (no external tracking wheel).
 OdometryMeasurement read_measurement()
 {
-    const double mm_per_deg = tuning.tracking_wheel_circ_mm() / 360.0; // Millimeters per tracking wheel degree
+    return OdometryMeasurement(
+        average_left_mm(),
+        average_right_mm(),
+        0.0,
+        imu_heading_rad(),
+        imu_rate_rad_s(),
+        false);
+}
+
+void odom_step_once(double dt)
+{
+    const OdometryMeasurement m = read_measurement();
+    ScopedMutex lock(g_odom_mutex);
+    const Pose2 prev = g_odometry.pose();
+    const Pose2 curr = g_odometry.Update(dt, m);
+    if (tuning.use_mcl && g_mcl_localizer.initialized()) {
+        g_mcl_localizer.PredictFromPoseDelta(prev, curr);
+        g_mcl_localizer.AnchorHeading(curr.heading);
+        g_mcl_prev_odom = curr;
+    }
+}
+
+int odom_task_fn()
+{
+    vex::timer loop_timer;
+    double prev_t = loop_timer.time(vex::sec);
+
+    // Ensure odometry baseline is initialized cleanly on task entry
+    {
+        const OdometryMeasurement init_m = read_measurement();
+        ScopedMutex lock(g_odom_mutex);
+        g_odometry.Update(0.010, init_m);
+        g_mcl_prev_odom = g_odometry.pose();
+    }
+
+    while (!g_odom_stop_req.load()) {
+        const double now_t = loop_timer.time(vex::sec);
+        double dt = now_t - prev_t;
+        prev_t = now_t;
+        if (!std::isfinite(dt) || dt < kMinDtSec) {
+            dt = 0.010;
+        } else if (dt > kMaxDtSec) {
+            dt = kMaxDtSec;
+        }
+
+        odom_step_once(dt);
+        vex::this_thread::sleep_for(kOdomLoopPeriodMs);
+    }
+
+    g_odom_task_exited.store(true);
+    return 0;
+}
+
+double timeout_for(double timeout_s, double planned_s)
+{
+    return (std::isfinite(timeout_s) && timeout_s > 0.0)
+               ? timeout_s
+               : (planned_s + tuning.motion_timeout_margin_s);
+}
+
+double wait_tick(timer& clock, double& last_s)
+{
+    const double hz = (std::isfinite(tuning.control_hz) && tuning.control_hz > 1.0)
+                          ? tuning.control_hz
+                          : 100.0;
+    const int loop_ms = static_cast<int>(1000.0 / hz + 0.5);
+    wait(std::max(1, loop_ms), msec);
+    const double now = clock.time(sec);
+    const double dt = now - last_s;
+    last_s = now;
+    return ClampDouble(std::isfinite(dt) ? dt : 0.010, 0.001, 0.05);
+}
+
+Pose2 global_to_local_frame(const Pose2& global, const Pose2& origin)
+{
+    const double gx = global.x - origin.x;
+    const double gy = global.y - origin.y;
+    const double c = std::cos(origin.heading);
+    const double s = std::sin(origin.heading);
     return {
-        average_left_mm(),                                         // Average left chassis travel in mm
-        average_right_mm(),                                        // Average right chassis travel in mm
-        tracking_parallel.position(degrees) * mm_per_deg,          // Parallel tracking wheel travel in mm
-        tuning.use_horizontal_tracking_wheel                       // Lateral tracking wheel travel in mm if enabled
-            ? tracking_perp.position(degrees) * mm_per_deg : 0.0,
-        imu_heading_rad(),                                         // Inertial heading in radians
-        imu.gyroRate(zaxis, dps) * kDegToRad                       // Inertial angular velocity in rad/s
+        c * gx + s * gy,
+        -s * gx + c * gy,
+        global.heading - origin.heading
     };
 }
 
-// Determines execution timeout, using user input if specified or planned duration + safety margin
-double timeout_for(double timeout_s, double planned_s)
+Pose2 to_path_frame(const Pose2& local_pose, bool reverse)
 {
-    return timeout_s > 0.0 ? timeout_s : planned_s + tuning.motion_timeout_margin_s; // Return active timeout limit
+    if (!reverse) return local_pose;
+    return {-local_pose.x, -local_pose.y, local_pose.heading};
 }
 
-// Pauses execution for one control loop period and calculates measured loop delta time in seconds
-double wait_tick(timer& clock, double& last_s)
+void log_extended_telemetry(const TelemetrySample& sample, double actual_dt_s)
 {
-    const int loop_ms = static_cast<int>(1000.0 / tuning.control_hz + 0.5); // Loop duration in milliseconds
-    wait(loop_ms, msec);                                           // Pause execution for control period
-    const double now = clock.time(sec);                            // Query current timer timestamp in seconds
-    const double dt = now - last_s;                                // Calculate delta time since previous tick
-    last_s = now;                                                  // Update previous timestamp
-    return std::max(0.001, std::min(0.05, dt));                    // Clamp delta time to avoid timer spikes
+    TelemetryLog(sample,
+                 actual_dt_s,
+                 chassis.GetMaxMotorTempC(),
+                 chassis.GetMaxMotorCurrentA(),
+                 lift_position_deg(),
+                 lift_target_deg(),
+                 lift_last_voltage());
 }
 
-// Transforms robot pose into path frame: inverts coordinates for reverse trajectories
-Pose2 to_path_frame(const Pose2& pose, bool reverse)
-{
-    if (!reverse) return pose;                                     // Forward moves use standard pose
-    return {-pose.x, -pose.y, pose.heading};                       // Reverse moves invert positional coordinates
-}
+// ============================================================================
+// Core Motion Implementations (Called by Blocking & Async Wrappers)
+// ============================================================================
 
-// Core path-following engine: executes a Bezier curve defined by endpoint relative to current pose
-bool follow_path(double dx, double dy, double end_heading_rad, double speed_pct, double timeout_s)
+bool follow_path_impl(double dx, double dy, double end_heading_rad,
+                      double speed_pct, double timeout_s,
+                      double early_exit_in, double v_start_in_s, double v_end_in_s)
 {
-    const bool reverse = dx < 0.0;                                 // Reverse trajectory if longitudinal offset is negative
-    BezierPath path;                                               // Instantiate Bezier path geometry
-    if (!path.Configure(reverse ? -dx : dx, reverse ? -dy : dy,    // Build cubic Bezier curve with curvature limits
+    const bool reverse = dx < 0.0;
+    BezierPath path;
+    if (!path.Configure(reverse ? -dx : dx, reverse ? -dy : dy,
                         end_heading_rad, tuning.min_turn_radius_mm())) {
-        show_failure("Auton path invalid");                        // Display error if curve generation failed
-        return false;                                              // Return false to indicate motion failure
+        show_failure("Auton path invalid");
+        return false;
     }
 
-    Odometry odom(tuning.use_horizontal_tracking_wheel             // Instantiate fresh local odometry instance
-                      ? tuning.horizontal_wheel_offset_mm() : 0.0);
-    const OdometryMeasurement initial = read_measurement();        // Sample initial robot state
-    odom.Reset(initial, initial.inertial_heading);                 // Tare local odometry frame to current pose
+    if (!odom_is_running()) {
+        odom_step_once(0.010);
+    }
+    const Pose2 start_global = get_pose();
+    const Pose2 start_path = to_path_frame(global_to_local_frame(start_global, start_global), reverse);
 
-    DriveController controller;                                    // Instantiate dual-LADRC path controller
-    controller.SetSettleSpeeds(tuning.settle_speed_mm_s(),         // Set linear settle speed threshold
-                               tuning.settle_turn_rate_rad_s());   // Set angular settle rate threshold
-    if (!controller.StartPath(path, to_path_frame(odom.pose(), reverse), // Initialize trajectory profile
-                              tuning.v_max_mm_s() * speed_scale(speed_pct), // Scale max cruise speed
-                              tuning.a_max_mm_s2())) {             // Set acceleration limits
-        show_failure("Auton drive limits invalid");                // Display error if limits violated motor limits
-        return false;                                              // Return false on limit error
+    DriveController controller;
+    MotionExitParams exit_params = MotionExitParams::FromTuning();
+    controller.SetExitParams(exit_params);
+    controller.SetEarlyExit(std::max(0.0, std::isfinite(early_exit_in) ? early_exit_in : 0.0) * kMmPerIn,
+                            0.0);
+    controller.SetStallExit(true);
+
+    const double v_max = tuning.v_max_mm_s() * speed_scale(speed_pct);
+    const double v_start = std::max(0.0, std::isfinite(v_start_in_s) ? v_start_in_s : 0.0) * kMmPerIn;
+    const double v_end = std::max(0.0, std::isfinite(v_end_in_s) ? v_end_in_s : 0.0) * kMmPerIn;
+
+    if (!controller.StartPath(path, start_path, v_max, tuning.a_max_mm_s2(),
+                              v_start, v_end, true)) {
+        show_failure("Auton drive limits invalid");
+        return false;
     }
 
-    const unsigned int log_segment = TelemetryBeginSegment();      // Tag data for this autonomous motion segment
-    const double limit_s = timeout_for(timeout_s, controller.profile().duration()); // Compute abort timeout
-    timer clock;                                                   // Create loop timer
-    double last_s = clock.time(sec);                               // Initialize last timestamp
-    while (controller.active() && clock.time(sec) < limit_s) {     // Iterate while trajectory is active and within timeout
-        const double dt = wait_tick(clock, last_s);                // Wait for next control tick
-        const Pose2 pose = to_path_frame(odom.Update(dt, read_measurement()), reverse); // Update local pose
-        const double sample_profile_time = controller.elapsed(); // Reference timestamp for this measured sample
-        const DriveVoltages out = controller.Update(dt, pose, available_voltage()); // Run controller update
-        if (controller.faulted()) {                                // Check for controller numerical fault
-            show_failure("Auton drive fault");                     // Display fault message
-            return false;                                          // Abort on fault
+    const double path_len_in = path.length() / kMmPerIn;
+    set_motion_progress(0.0, path_len_in);
+
+    const unsigned int log_segment = TelemetryBeginSegment();
+    const double limit_s = timeout_for(timeout_s, controller.planned_duration());
+    timer clock;
+    double last_s = clock.time(sec);
+
+    while (controller.active() && clock.time(sec) < limit_s) {
+        if (g_motion_cancel_req.load()) {
+            stop_drive();
+            return false;
         }
-        if (reverse) set_drive(-out.right, -out.left);             // Swap and invert sides when driving in reverse
-        else set_drive(out.left, out.right);                       // Apply normal forward motor voltages
+
+        const double dt = wait_tick(clock, last_s);
+        if (!odom_is_running()) {
+            odom_step_once(dt);
+        }
+
+        const Pose2 global_pose = get_pose();
+        const Pose2 pose = to_path_frame(global_to_local_frame(global_pose, start_global), reverse);
+        const double sample_profile_time = controller.elapsed();
+        const DriveVoltages out = controller.Update(dt, pose, available_voltage());
+
+        if (controller.faulted()) {
+            show_failure("Auton drive fault");
+            return false;
+        }
+
+        if (reverse) set_drive(-out.right, -out.left);
+        else set_drive(out.left, out.right);
+
+        const double measured_s = MeasurePathDistance(path, {pose.x, pose.y});
+        set_motion_progress(measured_s / kMmPerIn, (path.length() - measured_s) / kMmPerIn);
+
         if (TelemetryActive()) {
-            const QuinticState ref = controller.profile().Sample(sample_profile_time);
+            const QuinticState ref = controller.SampleReference(sample_profile_time);
             const Point2 ref_point = path.PointAt(ref.position);
             const double ref_heading = path.HeadingAt(ref.position);
-            const double measured_s = MeasurePathDistance(path, {pose.x, pose.y});
             const Point2 closest = path.PointAt(path.ProjectDistance({pose.x, pose.y}));
             const double cross_track = -(pose.x - closest.x) * std::sin(ref_heading) +
                                        (pose.y - closest.y) * std::cos(ref_heading);
@@ -357,75 +413,110 @@ bool follow_path(double dx, double dy, double end_heading_rad, double speed_pct,
                 ref_heading / kDegToRad, pose.heading / kDegToRad,
                 ref_point.x / kMmPerIn, ref_point.y / kMmPerIn,
                 pose.x / kMmPerIn, pose.y / kMmPerIn,
-                cross_track / kMmPerIn
+                cross_track / kMmPerIn,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u
             };
-            TelemetryLog(sample);
+            log_extended_telemetry(sample, dt);
         }
     }
 
-    if (controller.active()) {                                     // If controller remained active, timeout occurred
-        show_failure("Auton drive timeout");                       // Display timeout notice
-        return false;                                              // Motion did not settle in time
+    if (controller.active()) {
+        show_failure("Auton drive timeout");
+        return false;
     }
-    return true;                                                   // Motion settled successfully within tolerances
-    // NOTE: Motors naturally decay to zero via LADRC controller,
-    // enabling smooth chaining without stepping/stopping between motions.
+    set_motion_progress(path_len_in, 0.0);
+    return true;
 }
 
-// Rotates the robot in place by a relative angle in radians using angular LADRC and quintic profile
-bool turn_by(double angle_rad, double speed_pct, double timeout_s)
+bool turn_by_impl(double angle_rad, double speed_pct, double timeout_s, double early_exit_deg)
 {
-    if (!ValidateQuinticLimits(tuning.turn_a_max_rad_s2(),         // Validate turn acceleration limits
-                               tuning.turn_b0_rad(), tuning.turn_wc(), tuning.max_voltage)) {
-        show_failure("Auton turn limits invalid");                 // Display limit validation error
-        return false;                                              // Abort turn on invalid limits
+    if (!std::isfinite(tuning.turn_a_max_rad_s2()) || tuning.turn_a_max_rad_s2() <= 0.0 ||
+        !std::isfinite(tuning.turn_b0_rad()) || tuning.turn_b0_rad() <= 0.0 ||
+        !std::isfinite(tuning.turn_wc()) || tuning.turn_wc() <= 0.0 ||
+        !std::isfinite(tuning.max_voltage) || tuning.max_voltage <= 0.0) {
+        show_failure("Auton turn limits invalid");
+        return false;
     }
-    if (!std::isfinite(angle_rad)) {                               // Check if turn angle is valid
-        show_failure("Auton turn angle invalid");                  // Display invalid angle error
-        return false;                                              // Abort on NaN/Inf
+    if (!std::isfinite(angle_rad)) {
+        show_failure("Auton turn angle invalid");
+        return false;
     }
-    if (std::fabs(angle_rad) < 1e-6) return true;                  // Trivial zero-angle turn completes immediately
-
-    QuinticProfile profile;                                        // Instantiate angular quintic profile
-    if (!profile.Configure(angle_rad, tuning.turn_v_max_rad_s() * speed_scale(speed_pct), // Plan quintic velocity profile
-                           tuning.turn_a_max_rad_s2())) {          // Set angular acceleration limit
-        show_failure("Auton turn profile invalid");                // Display profile calculation failure
-        return false;                                              // Abort on profile failure
+    if (std::fabs(angle_rad) < 1e-6) {
+        set_motion_progress(0.0, 0.0);
+        return true;
     }
 
-    const double start = imu_heading_rad();                        // Record starting heading in radians
-    const double target = start + angle_rad;                       // Compute target heading in radians
-    Ladrc2 heading(tuning.turn_wc(), tuning.turn_b0_rad(),         // Instantiate heading LADRC controller
-                   tuning.turn_wo(), tuning.turn_max_disturb_rad()); // Pass observer bandwidth and disturbance clamp
-    heading.Reset(start, 0.0);                                     // Reset observer to initial heading
-    heading.SetAppliedInput(0.0);                                  // Clear applied input voltage
+    QuinticProfile profile;
+    if (!profile.Configure(angle_rad,
+                           tuning.turn_v_max_rad_s() * speed_scale(speed_pct),
+                           tuning.turn_a_max_rad_s2())) {
+        show_failure("Auton turn profile invalid");
+        return false;
+    }
 
-    double elapsed = 0.0;                                          // Initialize elapsed profile duration
-    double hold = 0.0;                                             // Initialize settled hold duration
-    const unsigned int log_segment = TelemetryBeginSegment();      // Tag this turn in the CSV
-    const double limit_s = timeout_for(timeout_s, profile.duration()); // Calculate abort timeout
-    timer clock;                                                   // Create loop timer
-    double last_s = clock.time(sec);                               // Initialize last timestamp
-    while (clock.time(sec) < limit_s) {                            // Loop until settled or timeout expires
-        const double dt = wait_tick(clock, last_s);                // Wait for next control tick
-        const double measured = imu_heading_rad();                 // Read current heading from inertial sensor
-        const bool profile_done = elapsed >= profile.duration();   // Check if profile duration has finished
-        const QuinticState ref = profile_done                      // Sample trajectory reference state
-            ? QuinticState{angle_rad, 0.0, 0.0, true}
-            : profile.Sample(elapsed);
+    const double start = imu_heading_rad();
+    const double target = start + angle_rad;
+    Ladrc2 heading(tuning.turn_wc(), tuning.turn_b0_rad(),
+                   tuning.turn_wo(), tuning.turn_max_disturb_rad());
+    heading.Reset(start, 0.0);
+    heading.SetAppliedInput(0.0);
 
-        const double u = heading.Update(dt, measured, start + ref.position, // Run LADRC heading update
-                                        ref.velocity, ref.acceleration);
-        if (!heading.valid()) {                                    // Detect numerical instability
-            show_failure("Auton turn fault");                      // Display fault message
-            return false;                                          // Abort on fault
+    MotionExitParams exit_params = MotionExitParams::FromTuning();
+    exit_params.early_exit_mm = 0.0;
+    exit_params.early_exit_rad = std::max(0.0, std::isfinite(early_exit_deg) ? early_exit_deg : 0.0) * kDegToRad;
+    exit_params.enable_stall_exit = true;
+    MotionExitMonitor exit_monitor;
+    exit_monitor.Reset(exit_params);
+
+    const double total_deg = std::fabs(angle_rad) / kDegToRad;
+    set_motion_progress(0.0, total_deg);
+
+    double elapsed = 0.0;
+    double prev_measured = start;
+    double filtered_omega = 0.0;
+    const unsigned int log_segment = TelemetryBeginSegment();
+    const double limit_s = timeout_for(timeout_s, profile.duration());
+    timer clock;
+    double last_s = clock.time(sec);
+
+    while (clock.time(sec) < limit_s) {
+        if (g_motion_cancel_req.load()) {
+            stop_drive();
+            return false;
         }
 
-        const double limit = available_voltage();                  // Query available battery voltage limit
-        const bool saturated = std::fabs(u) > limit;               // Check if commanded voltage saturates battery
-        const double applied = std::max(-limit, std::min(limit, u)); // Clamp voltage command to supply limits
-        set_drive(applied, -applied);                              // Apply differential turning voltage (CW = left+, right-)
-        heading.SetAppliedInput(applied);                          // Feed back actual voltage to heading ESO
+        const double dt = wait_tick(clock, last_s);
+        if (!odom_is_running()) {
+            odom_step_once(dt);
+        }
+
+        const double measured = imu_heading_rad();
+        const bool profile_done = elapsed >= profile.duration();
+        const QuinticState ref = profile_done
+                                     ? QuinticState{angle_rad, 0.0, 0.0, true}
+                                     : profile.Sample(elapsed);
+
+        const double u = heading.Update(dt, measured, start + ref.position,
+                                        ref.velocity, ref.acceleration);
+        if (!heading.valid()) {
+            show_failure("Auton turn fault");
+            return false;
+        }
+
+        const double limit = available_voltage();
+        const double applied = ClampDouble(u, -limit, limit);
+        set_drive(applied, -applied);
+        heading.SetAppliedInput(applied);
+
+        const double inst_omega = (measured - prev_measured) / dt;
+        filtered_omega = 0.7 * filtered_omega + 0.3 * inst_omega;
+        prev_measured = measured;
+
+        const double heading_err_rad = target - measured;
+        const double traveled_deg = std::fabs(measured - start) / kDegToRad;
+        const double remaining_deg = std::fabs(heading_err_rad) / kDegToRad;
+        set_motion_progress(traveled_deg, remaining_deg);
+
         if (TelemetryActive()) {
             const double measured_deg = (measured - start) / kDegToRad;
             const double measured_heading_deg = measured / kDegToRad;
@@ -437,71 +528,1100 @@ bool turn_by(double angle_rad, double speed_pct, double timeout_s)
                 heading.velocity_estimate() / kDegToRad,
                 ref.acceleration / kDegToRad, heading.disturbance() / kDegToRad,
                 "deg/s", "deg/s^2", applied, battery, applied, -applied,
-                ref_deg, measured_heading_deg, 0.0, 0.0, 0.0, 0.0, 0.0
+                ref_deg, measured_heading_deg, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u
             };
-            TelemetryLog(sample);
+            log_extended_telemetry(sample, dt);
         }
 
-        if (!profile_done && !saturated) elapsed += dt;            // Advance profile time when not saturated
+        if (!profile_done) {
+            elapsed += dt;
+        }
 
-        if (profile_done) {                                        // Evaluate settling criteria once profile ends
-            const bool on_target =                                 // Check if heading error is within tolerance
-                std::fabs(target - measured) <= tuning.turn_tolerance_rad();
-            const bool stopped =                                   // Check if rotational rate is below settle threshold
-                std::fabs(heading.velocity_estimate()) <= tuning.settle_turn_rate_rad_s();
-            hold = on_target && stopped ? hold + dt : 0.0;         // Accumulate settled hold time or reset
-            if (hold >= tuning.settle_hold_time_s) {               // Check if robot maintained tolerance long enough
-                return true;                                       // Turn settled successfully (LADRC naturally decelerates)
+        // Convert rotational wheel rim speed to mm/s so stall_vel_mm_s applies uniformly
+        const double wheel_rim_speed_mm_s = 0.5 * tuning.track_width_mm() * std::fabs(filtered_omega);
+        const MotionExitReason reason = exit_monitor.Update(
+            dt, profile_done,
+            0.0, 0.0, heading_err_rad,
+            0.0, heading.velocity_estimate(),
+            applied, wheel_rim_speed_mm_s);
+
+        if (reason != MotionExitReason::None) {
+            set_motion_progress(total_deg, 0.0);
+            return true;
+        }
+    }
+
+    show_failure("Auton turn timeout");
+    return false;
+}
+
+bool move_to_point_impl(double x_in, double y_in, bool reversed,
+                        double max_vel_in_s, double early_exit_in, double timeout_s)
+{
+    if (!std::isfinite(x_in) || !std::isfinite(y_in)) {
+        show_failure("Auton MTP input invalid");
+        return false;
+    }
+
+    if (!odom_is_running()) {
+        odom_step_once(0.010);
+    }
+
+    const double tx_mm = x_in * kMmPerIn;
+    const double ty_mm = y_in * kMmPerIn;
+    const Pose2 start_pose = get_pose();
+    const double d0_mm = std::hypot(tx_mm - start_pose.x, ty_mm - start_pose.y);
+    if (d0_mm < 1e-3) {
+        set_motion_progress(0.0, 0.0);
+        return true;
+    }
+
+    const double v_max_mm_s = (std::isfinite(max_vel_in_s) && max_vel_in_s > 0.0)
+                                  ? std::min(tuning.v_max_mm_s(), max_vel_in_s * kMmPerIn)
+                                  : tuning.v_max_mm_s();
+    const double a_max_mm_s2 = std::max(100.0, tuning.a_max_mm_s2());
+    const double planned_s = (d0_mm / std::max(100.0, v_max_mm_s)) + 1.5;
+    const double limit_s = (std::isfinite(timeout_s) && timeout_s > 0.0)
+                               ? timeout_s
+                               : (planned_s + tuning.motion_timeout_margin_s);
+
+    Ladrc2 lat_ctrl(tuning.drive_wc(), tuning.drive_b0_mm(),
+                    tuning.drive_wo(), tuning.drive_max_disturb_mm());
+    Ladrc2 heading_ctrl(tuning.turn_wc(), tuning.turn_b0_rad(),
+                        tuning.turn_wo(), tuning.turn_max_disturb_rad());
+
+    lat_ctrl.Reset(-d0_mm, 0.0);
+    lat_ctrl.SetAppliedInput(0.0);
+    heading_ctrl.Reset(start_pose.heading, 0.0);
+    heading_ctrl.SetAppliedInput(0.0);
+
+    MotionExitParams exit_params = MotionExitParams::FromTuning();
+    exit_params.early_exit_mm = std::max(0.0, std::isfinite(early_exit_in) ? early_exit_in : 0.0) * kMmPerIn;
+    exit_params.early_exit_rad = 0.0;
+    exit_params.enable_stall_exit = true;
+    MotionExitMonitor exit_monitor;
+    exit_monitor.Reset(exit_params);
+
+    const double close_radius_mm = std::max(150.0, 2.5 * tuning.large_pos_tol_mm());
+    bool close_locked = false;
+    double locked_heading = start_pose.heading;
+
+    double ref_pos = -d0_mm;
+    double ref_vel = 0.0;
+    double prev_dist = d0_mm;
+    double measured_vel_filtered = 0.0;
+
+    set_motion_progress(0.0, d0_mm / kMmPerIn);
+
+    const unsigned int log_segment = TelemetryBeginSegment();
+    timer clock;
+    double last_s = clock.time(sec);
+
+    while (clock.time(sec) < limit_s) {
+        if (g_motion_cancel_req.load()) {
+            stop_drive();
+            return false;
+        }
+
+        const double dt = wait_tick(clock, last_s);
+        if (!odom_is_running()) {
+            odom_step_once(dt);
+        }
+
+        const Pose2 cur = get_pose();
+        const double dx = tx_mm - cur.x;
+        const double dy = ty_mm - cur.y;
+        const double dist = std::hypot(dx, dy);
+
+        double target_heading = locked_heading;
+        if (!close_locked) {
+            const double angle_to_pt = std::atan2(dy, dx);
+            target_heading = reversed ? (angle_to_pt + kPi) : angle_to_pt;
+            if (dist <= close_radius_mm) {
+                close_locked = true;
+                locked_heading = target_heading;
             }
         }
+
+        const double target_near = WrapToNear(target_heading, cur.heading);
+        const double theta_err = target_near - cur.heading;
+        const double travel_dir = reversed ? (target_heading + kPi) : target_heading;
+
+        // When close, use signed projection onto locked travel axis to handle tiny overshoot
+        const double signed_dist = close_locked
+                                       ? (dx * std::cos(travel_dir) + dy * std::sin(travel_dir))
+                                       : dist;
+        const double y_meas = -signed_dist;
+
+        // Velocity-limited stopping envelope driven from remaining reference distance (-ref_pos)
+        const double cos_err = std::cos(theta_err);
+        const double align_scale = close_locked ? 1.0 : std::max(0.0, cos_err);
+        const double ref_rem = -ref_pos;
+        const double v_brake = std::sqrt(2.0 * a_max_mm_s2 * std::fabs(ref_rem));
+        const double v_des_mag = std::min(v_max_mm_s, v_brake) * align_scale;
+        const double v_des = (ref_rem >= 0.0) ? v_des_mag : -v_des_mag;
+
+        const double dv = ClampDouble(v_des - ref_vel, -a_max_mm_s2 * dt, a_max_mm_s2 * dt);
+        double ref_acc = dv / dt;
+        const double prev_ref_pos = ref_pos;
+        ref_vel += dv;
+        ref_pos += ref_vel * dt;
+
+        // Prevent reference from crossing past 0.0 or running far ahead of physical pose
+        if ((prev_ref_pos <= 0.0 && ref_pos >= 0.0) ||
+            (prev_ref_pos >= 0.0 && ref_pos <= 0.0)) {
+            ref_pos = 0.0;
+            ref_vel = 0.0;
+            ref_acc = 0.0;
+        }
+        ref_pos = ClampDouble(ref_pos, y_meas - 150.0, y_meas + 150.0);
+        if ((signed_dist >= 0.0 && ref_pos > 0.0) ||
+            (signed_dist <= 0.0 && ref_pos < 0.0)) {
+            ref_pos = 0.0;
+            ref_vel = 0.0;
+            ref_acc = 0.0;
+        }
+
+        double u_lat = lat_ctrl.Update(dt, y_meas, ref_pos, ref_vel, ref_acc);
+        const double u_turn = heading_ctrl.Update(dt, cur.heading, target_near, 0.0, 0.0);
+
+        if (!lat_ctrl.valid() || !heading_ctrl.valid()) {
+            show_failure("Auton MTP fault");
+            return false;
+        }
+
+        // Cosine scaling reduces forward drive while heading error is large
+        if (!close_locked) {
+            u_lat *= std::max(0.0, cos_err);
+        }
+
+        const double v_limit = available_voltage();
+        const double vel_v_cap = v_limit * ClampDouble(v_max_mm_s / std::max(1.0, tuning.v_max_mm_s()), 0.1, 1.0);
+        u_lat = ClampDouble(u_lat, -vel_v_cap, vel_v_cap);
+
+        const double u_long = reversed ? -u_lat : u_lat;
+        const DriveVoltages out = MixAngularPriority(u_long, u_turn, v_limit);
+        set_drive(out.left, out.right);
+
+        const double applied_long = 0.5 * (out.left + out.right);
+        const double applied_turn = 0.5 * (out.left - out.right);
+        lat_ctrl.SetAppliedInput(reversed ? -applied_long : applied_long);
+        heading_ctrl.SetAppliedInput(applied_turn);
+
+        const double inst_vel = (prev_dist - dist) / dt;
+        measured_vel_filtered = 0.7 * measured_vel_filtered + 0.3 * inst_vel;
+        prev_dist = dist;
+
+        set_motion_progress(std::max(0.0, (d0_mm - dist) / kMmPerIn), dist / kMmPerIn);
+
+        if (TelemetryActive()) {
+            TelemetrySample sample = {
+                log_segment, "mtp", true, TelemetryTime(), "in",
+                (d0_mm + ref_pos) / kMmPerIn, (d0_mm - dist) / kMmPerIn,
+                ref_vel / kMmPerIn, lat_ctrl.velocity_estimate() / kMmPerIn,
+                ref_acc / kMmPerIn, lat_ctrl.disturbance() / kMmPerIn,
+                "in/s", "in/s^2", u_long, Brain.Battery.voltage(volt),
+                out.left, out.right,
+                target_near / kDegToRad, cur.heading / kDegToRad,
+                x_in, y_in, cur.x / kMmPerIn, cur.y / kMmPerIn,
+                0.0,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u
+            };
+            log_extended_telemetry(sample, dt);
+        }
+
+        const bool near_target = (dist <= close_radius_mm) || (std::fabs(ref_pos) <= 2.0);
+        const MotionExitReason reason = exit_monitor.Update(
+            dt, near_target,
+            dist, dist, 0.0,
+            lat_ctrl.velocity_estimate(), heading_ctrl.velocity_estimate(),
+            applied_long, std::fabs(measured_vel_filtered));
+
+        if (reason != MotionExitReason::None) {
+            set_motion_progress(d0_mm / kMmPerIn, 0.0);
+            return true;
+        }
     }
 
-    show_failure("Auton turn timeout");                            // Display timeout notice
-    return false;                                                  // Turn did not settle in time
-    // NOTE: Motors naturally decay to zero via LADRC controller,
-    // enabling smooth chaining without stepping/stopping between motions.
+    show_failure("Auton MTP timeout");
+    return false;
 }
+
+bool move_to_pose_impl(double x_in, double y_in, double target_heading_deg,
+                       double lead, bool reversed,
+                       double max_vel_in_s, double early_exit_in, double timeout_s)
+{
+    if (!std::isfinite(x_in) || !std::isfinite(y_in) || !std::isfinite(target_heading_deg)) {
+        show_failure("Auton Boomerang invalid");
+        return false;
+    }
+
+    if (!odom_is_running()) {
+        odom_step_once(0.010);
+    }
+
+    const double tx_mm = x_in * kMmPerIn;
+    const double ty_mm = y_in * kMmPerIn;
+    const double theta_t = target_heading_deg * kDegToRad;
+    const double lead_val = (std::isfinite(lead) && lead >= 0.0)
+                                ? ClampDouble(lead, 0.0, 0.95)
+                                : ClampDouble(tuning.boomerang_lead, 0.0, 0.95);
+    const double drift_k = (std::isfinite(tuning.boomerang_drift_k) && tuning.boomerang_drift_k > 0.0)
+                               ? tuning.boomerang_drift_k
+                               : 2.0;
+
+    const Pose2 start_pose = get_pose();
+    const double d0_mm = std::hypot(tx_mm - start_pose.x, ty_mm - start_pose.y);
+    const double v_max_mm_s = (std::isfinite(max_vel_in_s) && max_vel_in_s > 0.0)
+                                  ? std::min(tuning.v_max_mm_s(), max_vel_in_s * kMmPerIn)
+                                  : tuning.v_max_mm_s();
+    const double a_max_mm_s2 = std::max(100.0, tuning.a_max_mm_s2());
+    const double planned_s = (d0_mm / std::max(100.0, v_max_mm_s)) + 2.0;
+    const double limit_s = (std::isfinite(timeout_s) && timeout_s > 0.0)
+                               ? timeout_s
+                               : (planned_s + tuning.motion_timeout_margin_s);
+
+    Ladrc2 lat_ctrl(tuning.drive_wc(), tuning.drive_b0_mm(),
+                    tuning.drive_wo(), tuning.drive_max_disturb_mm());
+    Ladrc2 heading_ctrl(tuning.turn_wc(), tuning.turn_b0_rad(),
+                        tuning.turn_wo(), tuning.turn_max_disturb_rad());
+
+    lat_ctrl.Reset(-d0_mm, 0.0);
+    lat_ctrl.SetAppliedInput(0.0);
+    heading_ctrl.Reset(start_pose.heading, 0.0);
+    heading_ctrl.SetAppliedInput(0.0);
+
+    MotionExitParams exit_params = MotionExitParams::FromTuning();
+    exit_params.early_exit_mm = std::max(0.0, std::isfinite(early_exit_in) ? early_exit_in : 0.0) * kMmPerIn;
+    exit_params.early_exit_rad = 0.0;
+    exit_params.enable_stall_exit = true;
+    MotionExitMonitor exit_monitor;
+    exit_monitor.Reset(exit_params);
+
+    const double close_radius_mm = std::max(175.0, 2.5 * tuning.large_pos_tol_mm());
+    const double dir_sign = reversed ? -1.0 : 1.0;
+    const double travel_dir_t = reversed ? (theta_t + kPi) : theta_t;
+    bool close = (d0_mm <= close_radius_mm);
+
+    double ref_pos = -d0_mm;
+    double ref_vel = 0.0;
+    double prev_dist = d0_mm;
+    double measured_vel_filtered = 0.0;
+
+    set_motion_progress(0.0, d0_mm / kMmPerIn);
+
+    const unsigned int log_segment = TelemetryBeginSegment();
+    timer clock;
+    double last_s = clock.time(sec);
+
+    while (clock.time(sec) < limit_s) {
+        if (g_motion_cancel_req.load()) {
+            stop_drive();
+            return false;
+        }
+
+        const double dt = wait_tick(clock, last_s);
+        if (!odom_is_running()) {
+            odom_step_once(dt);
+        }
+
+        const Pose2 cur = get_pose();
+        const double dx_t = tx_mm - cur.x;
+        const double dy_t = ty_mm - cur.y;
+        const double dist = std::hypot(dx_t, dy_t);
+
+        if (!close && dist <= close_radius_mm) {
+            close = true;
+        }
+
+        // Boomerang carrot point matched to repo's (+X fwd, +Y right, +θ CW) frame:
+        //   forward:  carrot = target − d · lead · (cos(θ_t), sin(θ_t))
+        //   reversed: carrot = target + d · lead · (cos(θ_t), sin(θ_t))
+        const double carrot_x = close ? tx_mm : (tx_mm - dir_sign * dist * lead_val * std::cos(theta_t));
+        const double carrot_y = close ? ty_mm : (ty_mm - dir_sign * dist * lead_val * std::sin(theta_t));
+        const double dx_c = carrot_x - cur.x;
+        const double dy_c = carrot_y - cur.y;
+        const double dist_c = std::hypot(dx_c, dy_c);
+
+        double desired_heading = theta_t;
+        if (!close && dist_c > 1e-3) {
+            const double angle_to_carrot = std::atan2(dy_c, dx_c);
+            desired_heading = reversed ? (angle_to_carrot + kPi) : angle_to_carrot;
+        }
+
+        const double target_near = WrapToNear(desired_heading, cur.heading);
+        const double theta_err = target_near - cur.heading;
+
+        // Instantaneous arc curvature to carrot for lateral drift speed limiting
+        double v_curv_cap = v_max_mm_s;
+        if (!close && dist_c > 10.0) {
+            const double travel_h = reversed ? (cur.heading + kPi) : cur.heading;
+            const double y_local = -std::sin(travel_h) * dx_c + std::cos(travel_h) * dy_c;
+            const double kappa = (2.0 * std::fabs(y_local)) / (dist_c * dist_c);
+            if (kappa > 1e-6) {
+                v_curv_cap = std::sqrt(tuning.lateral_accel_max_mm() / (kappa * std::max(0.5, drift_k)));
+            }
+        }
+        const double v_eff_max = std::min(v_max_mm_s, v_curv_cap);
+
+        const double signed_dist = close
+                                       ? (dx_t * std::cos(travel_dir_t) + dy_t * std::sin(travel_dir_t))
+                                       : dist;
+        const double y_meas = -signed_dist;
+
+        const double cos_err = std::cos(theta_err);
+        const double align_scale = close ? 1.0 : std::max(0.0, cos_err);
+        const double ref_rem = -ref_pos;
+        const double v_brake = std::sqrt(2.0 * a_max_mm_s2 * std::fabs(ref_rem));
+        const double v_des_mag = std::min(v_eff_max, v_brake) * align_scale;
+        const double v_des = (ref_rem >= 0.0) ? v_des_mag : -v_des_mag;
+
+        const double dv = ClampDouble(v_des - ref_vel, -a_max_mm_s2 * dt, a_max_mm_s2 * dt);
+        double ref_acc = dv / dt;
+        const double prev_ref_pos = ref_pos;
+        ref_vel += dv;
+        ref_pos += ref_vel * dt;
+
+        // Prevent reference from crossing past 0.0 or running far ahead of physical pose
+        if ((prev_ref_pos <= 0.0 && ref_pos >= 0.0) ||
+            (prev_ref_pos >= 0.0 && ref_pos <= 0.0)) {
+            ref_pos = 0.0;
+            ref_vel = 0.0;
+            ref_acc = 0.0;
+        }
+        ref_pos = ClampDouble(ref_pos, y_meas - 150.0, y_meas + 150.0);
+        if ((signed_dist >= 0.0 && ref_pos > 0.0) ||
+            (signed_dist <= 0.0 && ref_pos < 0.0)) {
+            ref_pos = 0.0;
+            ref_vel = 0.0;
+            ref_acc = 0.0;
+        }
+
+        double u_lat = lat_ctrl.Update(dt, y_meas, ref_pos, ref_vel, ref_acc);
+        const double u_turn = heading_ctrl.Update(dt, cur.heading, target_near, 0.0, 0.0);
+
+        if (!lat_ctrl.valid() || !heading_ctrl.valid()) {
+            show_failure("Auton Boomerang fault");
+            return false;
+        }
+
+        if (!close) {
+            u_lat *= std::max(0.0, cos_err);
+        }
+
+        const double v_limit = available_voltage();
+        const double vel_v_cap = v_limit * ClampDouble(v_eff_max / std::max(1.0, tuning.v_max_mm_s()), 0.1, 1.0);
+        u_lat = ClampDouble(u_lat, -vel_v_cap, vel_v_cap);
+
+        const double u_long = reversed ? -u_lat : u_lat;
+        const DriveVoltages out = MixAngularPriority(u_long, u_turn, v_limit);
+        set_drive(out.left, out.right);
+
+        const double applied_long = 0.5 * (out.left + out.right);
+        const double applied_turn = 0.5 * (out.left - out.right);
+        lat_ctrl.SetAppliedInput(reversed ? -applied_long : applied_long);
+        heading_ctrl.SetAppliedInput(applied_turn);
+
+        const double inst_vel = (prev_dist - dist) / dt;
+        measured_vel_filtered = 0.7 * measured_vel_filtered + 0.3 * inst_vel;
+        prev_dist = dist;
+
+        set_motion_progress(std::max(0.0, (d0_mm - dist) / kMmPerIn), dist / kMmPerIn);
+
+        const double final_heading_err = WrapToNear(cur.heading, theta_t) - theta_t;
+
+        if (TelemetryActive()) {
+            TelemetrySample sample = {
+                log_segment, "boomerang", true, TelemetryTime(), "in",
+                (d0_mm + ref_pos) / kMmPerIn, (d0_mm - dist) / kMmPerIn,
+                ref_vel / kMmPerIn, lat_ctrl.velocity_estimate() / kMmPerIn,
+                ref_acc / kMmPerIn, lat_ctrl.disturbance() / kMmPerIn,
+                "in/s", "in/s^2", u_long, Brain.Battery.voltage(volt),
+                out.left, out.right,
+                target_near / kDegToRad, cur.heading / kDegToRad,
+                carrot_x / kMmPerIn, carrot_y / kMmPerIn,
+                cur.x / kMmPerIn, cur.y / kMmPerIn,
+                0.0,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u
+            };
+            log_extended_telemetry(sample, dt);
+        }
+
+        const MotionExitReason reason = exit_monitor.Update(
+            dt, close,
+            dist, dist, final_heading_err,
+            lat_ctrl.velocity_estimate(), heading_ctrl.velocity_estimate(),
+            applied_long, std::fabs(measured_vel_filtered));
+
+        if (reason != MotionExitReason::None) {
+            set_motion_progress(d0_mm / kMmPerIn, 0.0);
+            return true;
+        }
+    }
+
+    show_failure("Auton Boomerang timeout");
+    return false;
+}
+
+bool follow_path_ramsete_impl(const BezierPath& path, bool reversed,
+                              double max_vel_in_s, double timeout_s,
+                              bool chain_exit)
+{
+    if (!path.valid()) {
+        show_failure("Auton RAMSETE invalid");
+        return false;
+    }
+
+    BezierPath traj = path;
+    const double v_max_mm_s = (std::isfinite(max_vel_in_s) && max_vel_in_s > 0.0)
+                                  ? std::min(tuning.v_max_mm_s(), max_vel_in_s * kMmPerIn)
+                                  : tuning.v_max_mm_s();
+
+    // Build per-point curvature velocity profile unless caller already built a custom chained profile
+    if (!traj.has_velocity_profile() || (std::isfinite(max_vel_in_s) && max_vel_in_s > 0.0)) {
+        if (!traj.BuildVelocityProfile(v_max_mm_s,
+                                       tuning.a_max_mm_s2(),
+                                       tuning.lateral_accel_max_mm(),
+                                       tuning.track_width_mm(),
+                                       0.0, 0.0)) {
+            show_failure("Auton RAMSETE profile err");
+            return false;
+        }
+    }
+
+    if (!odom_is_running()) {
+        odom_step_once(0.010);
+    }
+
+    const RamseteController ramsete = RamseteController::FromTuning();
+    const double duration = traj.profile_duration();
+    const double limit_s = timeout_for(timeout_s, duration);
+    const double path_len_in = traj.length() / kMmPerIn;
+
+    MotionExitParams exit_params = MotionExitParams::FromTuning();
+    exit_params.enable_stall_exit = true;
+    MotionExitMonitor exit_monitor;
+    exit_monitor.Reset(exit_params);
+
+    set_motion_progress(0.0, path_len_in);
+
+    const unsigned int log_segment = TelemetryBeginSegment();
+    timer clock;
+    double last_s = clock.time(sec);
+    double elapsed = 0.0;
+    double prev_s = 0.0;
+    double vel_filtered = 0.0;
+
+    const Point2 end_pt = traj.PointAt(traj.length());
+    const double end_heading = traj.HeadingAt(traj.length()) + (reversed ? kPi : 0.0);
+
+    while (clock.time(sec) < limit_s) {
+        if (g_motion_cancel_req.load()) {
+            stop_drive();
+            return false;
+        }
+
+        const double dt = wait_tick(clock, last_s);
+        if (!odom_is_running()) {
+            odom_step_once(dt);
+        }
+
+        const Pose2 cur = get_pose();
+        const bool profile_done = elapsed >= duration;
+        const PathProfileState ref = profile_done
+                                         ? PathProfileState{traj.length(), 0.0, 0.0, true}
+                                         : traj.SampleProfileAtTime(elapsed);
+
+        const Point2 ref_pt = traj.PointAt(ref.distance);
+        const double ref_tangent = traj.HeadingAt(ref.distance);
+        const double kappa = traj.CurvatureAt(ref.distance);
+
+        const Pose2 desired = {
+            ref_pt.x,
+            ref_pt.y,
+            reversed ? (ref_tangent + kPi) : ref_tangent
+        };
+        const double desired_v = reversed ? -ref.velocity : ref.velocity;
+        const double desired_w = ref.velocity * kappa;
+
+        const RamseteOutput cmd = ramsete.Calculate(
+            cur, desired, desired_v, desired_w,
+            tuning.track_width_mm(), tuning.v_max_mm_s(), available_voltage());
+
+        set_drive(cmd.volts.left, cmd.volts.right);
+
+        const double measured_s = MeasurePathDistance(traj, {cur.x, cur.y});
+        const double inst_vel = (measured_s - prev_s) / dt;
+        vel_filtered = 0.7 * vel_filtered + 0.3 * inst_vel;
+        prev_s = measured_s;
+
+        const double dist_to_end = std::hypot(end_pt.x - cur.x, end_pt.y - cur.y);
+        const double heading_err = WrapToNear(cur.heading, end_heading) - end_heading;
+        set_motion_progress(measured_s / kMmPerIn, std::max(0.0, (traj.length() - measured_s) / kMmPerIn));
+
+        if (TelemetryActive()) {
+            const Point2 closest = traj.PointAt(traj.ProjectDistance({cur.x, cur.y}));
+            const double cross_track = -(cur.x - closest.x) * std::sin(ref_tangent) +
+                                       (cur.y - closest.y) * std::cos(ref_tangent);
+            TelemetrySample sample = {
+                log_segment, "ramsete", true, TelemetryTime(), "in",
+                ref.distance / kMmPerIn, measured_s / kMmPerIn,
+                ref.velocity / kMmPerIn, vel_filtered / kMmPerIn,
+                ref.acceleration / kMmPerIn, 0.0,
+                "in/s", "in/s^2", 0.5 * (cmd.volts.left + cmd.volts.right),
+                Brain.Battery.voltage(volt), cmd.volts.left, cmd.volts.right,
+                desired.heading / kDegToRad, cur.heading / kDegToRad,
+                ref_pt.x / kMmPerIn, ref_pt.y / kMmPerIn,
+                cur.x / kMmPerIn, cur.y / kMmPerIn,
+                cross_track / kMmPerIn,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u
+            };
+            log_extended_telemetry(sample, dt);
+        }
+
+        if (!profile_done) {
+            elapsed += dt;
+        } else if (chain_exit) {
+            // Seamless handoff to the next chained waypoint segment
+            return true;
+        }
+
+        const double applied_long = 0.5 * (cmd.volts.left + cmd.volts.right);
+        const MotionExitReason reason = exit_monitor.Update(
+            dt, profile_done,
+            dist_to_end, dist_to_end, heading_err,
+            vel_filtered, imu_rate_rad_s(),
+            applied_long, std::fabs(vel_filtered));
+
+        if (reason != MotionExitReason::None) {
+            set_motion_progress(path_len_in, 0.0);
+            return true;
+        }
+    }
+
+    show_failure("Auton RAMSETE timeout");
+    return false;
+}
+
+// ============================================================================
+// Async Motion Worker Task
+// ============================================================================
+
+int async_motion_task_fn()
+{
+    AsyncMotionJob job;
+    {
+        ScopedMutex lock(g_async_mutex);
+        job = g_async_job;
+    }
+
+    switch (job.type) {
+        case AsyncMotionType::Drive:
+            if (std::isfinite(job.a) && std::fabs(job.a) >= 1e-6) {
+                follow_path_impl(job.a * kMmPerIn, 0.0, 0.0,
+                                 job.b, job.c, job.d, job.e, job.f);
+            }
+            break;
+
+        case AsyncMotionType::Turn:
+            turn_by_impl(job.a * kDegToRad, job.b, job.c, job.d);
+            break;
+
+        case AsyncMotionType::BezierDrive:
+            if (std::isfinite(job.a) && std::isfinite(job.b) && std::isfinite(job.c)) {
+                follow_path_impl(job.a * kMmPerIn, job.b * kMmPerIn, job.c * kDegToRad,
+                                 job.d, job.e, job.f, job.g, job.h);
+            }
+            break;
+
+        case AsyncMotionType::MoveToPoint:
+            move_to_point_impl(job.a, job.b, job.flag, job.e, job.f, job.g);
+            break;
+
+        case AsyncMotionType::MoveToPose:
+            move_to_pose_impl(job.a, job.b, job.c, job.d, job.flag, job.e, job.f, job.g);
+            break;
+
+        case AsyncMotionType::None:
+        default:
+            break;
+    }
+
+    g_motion_running.store(false);
+    g_async_task_active.store(false);
+    g_async_task_exited.store(true);
+    return 0;
+}
+
+void launch_async_job(const AsyncMotionJob& job, double initial_remaining_in)
+{
+    motion_cancel();
+    {
+        ScopedMutex lock(g_async_mutex);
+        g_async_job = job;
+    }
+    set_motion_progress(0.0, initial_remaining_in);
+    g_motion_cancel_req.store(false);
+    g_motion_running.store(true);
+    g_async_task_active.store(true);
+    g_async_task_exited.store(false);
+    g_async_task = vex::task(async_motion_task_fn);
+}
+
+void ensure_no_async_conflict()
+{
+    if (g_async_task_active.load()) {
+        motion_cancel();
+    }
+    g_motion_cancel_req.store(false);
+}
+
 } // namespace
 
-// Executes a straight line drive: distance in inches, optional speed (1-100%), optional timeout
-bool drive(double distance_in, double speed_pct, double timeout_s)
+// ============================================================================
+// Persistent Global Odometry & DSR / MCL Localization Public API
+// ============================================================================
+
+void odom_start_task()
 {
-    if (!std::isfinite(distance_in)) {                             // Verify input distance is a valid number
-        show_failure("Auton drive distance invalid");              // Display invalid distance error
-        return false;                                              // Abort motion
+    if (g_odom_running.load()) {
+        return;
     }
-    if (std::fabs(distance_in) < 1e-6) return true;                // Zero-distance drive completes immediately
-    return follow_path(distance_in * kMmPerIn, 0.0, 0.0, speed_pct, timeout_s); // Execute linear path in mm
+    g_odom_stop_req.store(false);
+    g_odom_task_exited.store(false);
+    g_odom_running.store(true);
+    g_odom_task = vex::task(odom_task_fn);
 }
 
-// Executes a relative turn in place: angle in degrees (+90 = turn right 90 deg, -90 = turn left 90 deg)
-bool turn(double angle_deg, double speed_pct, double timeout_s)
+void odom_stop_task()
 {
-    return turn_by(angle_deg * kDegToRad, speed_pct, timeout_s);   // Convert degrees to radians and execute turn
+    if (!g_odom_running.load()) {
+        return;
+    }
+    g_odom_stop_req.store(true);
+    for (int i = 0; i < 25 && !g_odom_task_exited.load(); ++i) {
+        vex::this_thread::sleep_for(10);
+    }
+    if (!g_odom_task_exited.load()) {
+        g_odom_task.stop();
+        g_odom_task_exited.store(true);
+    }
+    g_odom_running.store(false);
 }
 
-// Executes an absolute turn to a field heading: heading in degrees relative to the field 0-degree reference
-bool turn_to(double heading_deg, double speed_pct, double timeout_s)
+bool odom_is_running()
 {
-    const double current_heading = imu.rotation(degrees);          // Read current continuous heading in degrees
-    const double error_deg = std::remainder(heading_deg - current_heading, 360.0); // Compute shortest-path angle error
-    return turn_by(error_deg * kDegToRad, speed_pct, timeout_s);   // Execute turn by shortest-path error
+    return g_odom_running.load();
 }
 
-// Executes a curved Bezier drive: forward displacement in inches, sideways in inches, end heading in degrees
-bool bezier_drive(double forward_in, double right_in, double end_heading_deg, double speed_pct, double timeout_s)
+void set_pose(double x_in, double y_in, double heading_deg)
 {
-    if (!std::isfinite(forward_in) || !std::isfinite(right_in) ||  // Verify all input coordinates are finite numbers
+    if (!std::isfinite(x_in) || !std::isfinite(y_in) || !std::isfinite(heading_deg)) {
+        return;
+    }
+    const OdometryMeasurement m = read_measurement();
+    const Pose2 target = {x_in * kMmPerIn, y_in * kMmPerIn, heading_deg * kDegToRad};
+
+    ScopedMutex lock(g_odom_mutex);
+    g_odometry.Reset(m, m.inertial_heading - target.heading);
+    g_odometry.SetPose(target);
+    if (tuning.use_mcl) {
+        g_mcl_localizer.Init(target);
+        g_mcl_prev_odom = target;
+    }
+}
+
+Pose2 get_pose()
+{
+    ScopedMutex lock(g_odom_mutex);
+    return g_odometry.pose();
+}
+
+double get_pose_x_in()
+{
+    return get_pose().x / kMmPerIn;
+}
+
+double get_pose_y_in()
+{
+    return get_pose().y / kMmPerIn;
+}
+
+double get_pose_heading_deg()
+{
+    return get_pose().heading / kDegToRad;
+}
+
+void localization_configure_sensor(int idx, const DistanceSensorMount& mount)
+{
+    if (idx < 0 || idx >= kMaxDistanceSensors) {
+        return;
+    }
+    ScopedMutex lock(g_odom_mutex);
+    g_distance_mounts[idx] = mount;
+    g_mcl_localizer.SetSensor(idx, mount);
+}
+
+bool localization_apply_distance_readings(const DistanceReading* readings, int count)
+{
+    if ((!tuning.use_distance_localization && !tuning.use_mcl) ||
+        readings == nullptr || count <= 0) {
+        return false;
+    }
+
+    const int n = std::min(count, kMaxDistanceSensors);
+    ScopedMutex lock(g_odom_mutex);
+    const Pose2 cur = g_odometry.pose();
+
+    if (tuning.use_mcl) {
+        if (!g_mcl_localizer.initialized()) {
+            g_mcl_localizer.Init(cur);
+            g_mcl_prev_odom = cur;
+        } else {
+            g_mcl_localizer.PredictFromPoseDelta(g_mcl_prev_odom, cur);
+            g_mcl_prev_odom = cur;
+        }
+        g_mcl_localizer.AnchorHeading(cur.heading);
+
+        if (g_mcl_localizer.UpdateSensors(readings, n)) {
+            const MclEstimate est = g_mcl_localizer.Estimate();
+            if (est.valid) {
+                const Pose2 corrected = {est.pose.x, est.pose.y, cur.heading};
+                g_odometry.SetPose(corrected);
+                g_mcl_prev_odom = corrected;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    int applied_count = 0;
+    const Pose2 corrected = DistanceWallResetAll(
+        cur, g_distance_mounts, readings, n, DefaultWallResetConfig(), &applied_count);
+    if (applied_count > 0) {
+        g_odometry.SetPose(corrected);
+        return true;
+    }
+    return false;
+}
+
+// ============================================================================
+// Blocking Autonomous Motion Public API
+// ============================================================================
+
+bool drive(double distance_in, double speed_pct, double timeout_s,
+           double early_exit_in, double v_start_in_s, double v_end_in_s)
+{
+    if (!std::isfinite(distance_in)) {
+        show_failure("Auton drive distance invalid");
+        return false;
+    }
+    if (std::fabs(distance_in) < 1e-6) return true;
+    ensure_no_async_conflict();
+    ScopedBlockingMotionGuard guard;
+    return follow_path_impl(distance_in * kMmPerIn, 0.0, 0.0,
+                            speed_pct, timeout_s,
+                            early_exit_in, v_start_in_s, v_end_in_s);
+}
+
+bool turn(double angle_deg, double speed_pct, double timeout_s, double early_exit_deg)
+{
+    ensure_no_async_conflict();
+    ScopedBlockingMotionGuard guard;
+    return turn_by_impl(angle_deg * kDegToRad, speed_pct, timeout_s, early_exit_deg);
+}
+
+bool turn_to(double heading_deg, double speed_pct, double timeout_s, double early_exit_deg)
+{
+    if (!odom_is_running()) {
+        odom_step_once(0.010);
+    }
+    const double current_heading = get_pose_heading_deg();
+    if (!std::isfinite(heading_deg) || !std::isfinite(current_heading)) {
+        show_failure("Auton turn_to invalid");
+        return false;
+    }
+    const double error_deg = std::remainder(heading_deg - current_heading, 360.0);
+    ensure_no_async_conflict();
+    ScopedBlockingMotionGuard guard;
+    return turn_by_impl(error_deg * kDegToRad, speed_pct, timeout_s, early_exit_deg);
+}
+
+bool bezier_drive(double forward_in, double right_in, double end_heading_deg,
+                  double speed_pct, double timeout_s,
+                  double early_exit_in, double v_start_in_s, double v_end_in_s)
+{
+    if (!std::isfinite(forward_in) || !std::isfinite(right_in) ||
         !std::isfinite(end_heading_deg)) {
-        show_failure("Auton bezier input invalid");                // Display invalid input message
-        return false;                                              // Abort curve
+        show_failure("Auton bezier input invalid");
+        return false;
     }
-    return follow_path(forward_in * kMmPerIn, right_in * kMmPerIn, // Convert inputs to mm and radians
-                       end_heading_deg * kDegToRad, speed_pct, timeout_s);
+    ensure_no_async_conflict();
+    ScopedBlockingMotionGuard guard;
+    return follow_path_impl(forward_in * kMmPerIn, right_in * kMmPerIn,
+                            end_heading_deg * kDegToRad,
+                            speed_pct, timeout_s,
+                            early_exit_in, v_start_in_s, v_end_in_s);
 }
 
-// Actively stops and holds the drivetrain using motor brake mode
 void sdrive()
 {
-    stop_drive();                                                  // Apply active brake to all 4 motors
+    stop_drive();
+}
+
+// ============================================================================
+// Global Pose Motions, Boomerang, RAMSETE & Multi-Waypoint Public API
+// ============================================================================
+
+bool move_to_point(double x_in, double y_in, bool reversed,
+                   double max_vel_in_s, double early_exit_in, double timeout_s)
+{
+    ensure_no_async_conflict();
+    ScopedBlockingMotionGuard guard;
+    return move_to_point_impl(x_in, y_in, reversed, max_vel_in_s, early_exit_in, timeout_s);
+}
+
+bool move_to_pose(double x_in, double y_in, double target_heading_deg,
+                  double lead, bool reversed,
+                  double max_vel_in_s, double early_exit_in, double timeout_s)
+{
+    ensure_no_async_conflict();
+    ScopedBlockingMotionGuard guard;
+    return move_to_pose_impl(x_in, y_in, target_heading_deg, lead, reversed,
+                             max_vel_in_s, early_exit_in, timeout_s);
+}
+
+bool follow_path_ramsete(const BezierPath& path, bool reversed,
+                         double max_vel_in_s, double timeout_s)
+{
+    ensure_no_async_conflict();
+    ScopedBlockingMotionGuard guard;
+    return follow_path_ramsete_impl(path, reversed, max_vel_in_s, timeout_s, false);
+}
+
+bool follow_waypoints(const std::vector<Waypoint2>& waypoints, bool reversed, double max_vel_in_s)
+{
+    if (waypoints.size() < 2) {
+        return false;
+    }
+
+    std::vector<BezierPath> segments = BuildMultiWaypointPath(
+        waypoints, 0.5, tuning.min_turn_radius_mm());
+    if (segments.empty()) {
+        show_failure("Auton waypoints invalid");
+        return false;
+    }
+
+    const double base_vmax = (std::isfinite(max_vel_in_s) && max_vel_in_s > 0.0)
+                                 ? std::min(tuning.v_max_mm_s(), max_vel_in_s * kMmPerIn)
+                                 : tuning.v_max_mm_s();
+
+    // Compute smooth junction velocities between consecutive segments
+    const std::size_t n_seg = segments.size();
+    std::vector<double> junction_v(n_seg + 1, 0.0);
+    for (std::size_t i = 1; i < n_seg; ++i) {
+        const double k_prev = std::fabs(segments[i - 1].CurvatureAt(segments[i - 1].length()));
+        const double k_next = std::fabs(segments[i].CurvatureAt(0.0));
+        const double k_max = std::max(k_prev, k_next);
+        double v_j = base_vmax;
+        if (k_max > 1e-6) {
+            const double v_lat = std::sqrt(tuning.lateral_accel_max_mm() / k_max);
+            const double v_wheel = base_vmax / (1.0 + 0.5 * tuning.track_width_mm() * k_max);
+            v_j = std::min(v_j, std::min(v_lat, v_wheel));
+        }
+        junction_v[i] = std::max(0.0, v_j);
+    }
+
+    ensure_no_async_conflict();
+    ScopedBlockingMotionGuard guard;
+
+    for (std::size_t i = 0; i < n_seg; ++i) {
+        if (g_motion_cancel_req.load()) {
+            stop_drive();
+            return false;
+        }
+        if (!segments[i].BuildVelocityProfile(base_vmax,
+                                              tuning.a_max_mm_s2(),
+                                              tuning.lateral_accel_max_mm(),
+                                              tuning.track_width_mm(),
+                                              junction_v[i],
+                                              junction_v[i + 1])) {
+            show_failure("Auton spline profile err");
+            return false;
+        }
+        const bool chain_next = (i + 1 < n_seg);
+        if (!follow_path_ramsete_impl(segments[i], reversed, -1.0, -1.0, chain_next)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool follow_jerry_path(const char* jerry_text, bool reversed, double max_vel_in_s)
+{
+    if (jerry_text == nullptr) {
+        return false;
+    }
+    const std::vector<Waypoint2> wps = ParseJerryPath(std::string(jerry_text), kMmPerIn);
+    if (wps.size() < 2) {
+        return false;
+    }
+    return follow_waypoints(wps, reversed, max_vel_in_s);
+}
+
+// ============================================================================
+// Async Motion Runner & waitUntil Public API
+// ============================================================================
+
+void drive_async(double distance_in, double speed_pct, double timeout_s,
+                 double early_exit_in, double v_start_in_s, double v_end_in_s)
+{
+    AsyncMotionJob job;
+    job.type = AsyncMotionType::Drive;
+    job.a = distance_in;
+    job.b = speed_pct;
+    job.c = timeout_s;
+    job.d = early_exit_in;
+    job.e = v_start_in_s;
+    job.f = v_end_in_s;
+    const double init_rem = std::isfinite(distance_in) ? std::fabs(distance_in) : 0.0;
+    launch_async_job(job, init_rem);
+}
+
+void turn_async(double angle_deg, double speed_pct, double timeout_s, double early_exit_deg)
+{
+    AsyncMotionJob job;
+    job.type = AsyncMotionType::Turn;
+    job.a = angle_deg;
+    job.b = speed_pct;
+    job.c = timeout_s;
+    job.d = early_exit_deg;
+    const double init_rem = std::isfinite(angle_deg) ? std::fabs(angle_deg) : 0.0;
+    launch_async_job(job, init_rem);
+}
+
+void bezier_drive_async(double forward_in, double right_in, double end_heading_deg,
+                        double speed_pct, double timeout_s,
+                        double early_exit_in, double v_start_in_s, double v_end_in_s)
+{
+    AsyncMotionJob job;
+    job.type = AsyncMotionType::BezierDrive;
+    job.a = forward_in;
+    job.b = right_in;
+    job.c = end_heading_deg;
+    job.d = speed_pct;
+    job.e = timeout_s;
+    job.f = early_exit_in;
+    job.g = v_start_in_s;
+    job.h = v_end_in_s;
+    const double init_rem = (std::isfinite(forward_in) && std::isfinite(right_in))
+                                ? std::hypot(forward_in, right_in)
+                                : 0.0;
+    launch_async_job(job, init_rem);
+}
+
+void move_to_point_async(double x_in, double y_in, bool reversed,
+                         double max_vel_in_s, double early_exit_in, double timeout_s)
+{
+    const Pose2 cur = get_pose();
+    const double init_rem = (std::isfinite(x_in) && std::isfinite(y_in))
+                                ? std::hypot(x_in - cur.x / kMmPerIn, y_in - cur.y / kMmPerIn)
+                                : 0.0;
+    AsyncMotionJob job;
+    job.type = AsyncMotionType::MoveToPoint;
+    job.a = x_in;
+    job.b = y_in;
+    job.flag = reversed;
+    job.e = max_vel_in_s;
+    job.f = early_exit_in;
+    job.g = timeout_s;
+    launch_async_job(job, init_rem);
+}
+
+void move_to_pose_async(double x_in, double y_in, double target_heading_deg,
+                        double lead, bool reversed,
+                        double max_vel_in_s, double early_exit_in, double timeout_s)
+{
+    const Pose2 cur = get_pose();
+    const double init_rem = (std::isfinite(x_in) && std::isfinite(y_in))
+                                ? std::hypot(x_in - cur.x / kMmPerIn, y_in - cur.y / kMmPerIn)
+                                : 0.0;
+    AsyncMotionJob job;
+    job.type = AsyncMotionType::MoveToPose;
+    job.a = x_in;
+    job.b = y_in;
+    job.c = target_heading_deg;
+    job.d = lead;
+    job.flag = reversed;
+    job.e = max_vel_in_s;
+    job.f = early_exit_in;
+    job.g = timeout_s;
+    launch_async_job(job, init_rem);
+}
+
+bool motion_is_running()
+{
+    return g_motion_running.load();
+}
+
+double motion_traveled_in()
+{
+    ScopedMutex lock(g_progress_mutex);
+    return g_motion_traveled_in;
+}
+
+double motion_remaining_in()
+{
+    ScopedMutex lock(g_progress_mutex);
+    return g_motion_remaining_in;
+}
+
+void wait_until_distance(double dist_in)
+{
+    if (!std::isfinite(dist_in)) {
+        return;
+    }
+    while (motion_is_running() &&
+           !g_motion_cancel_req.load() &&
+           motion_traveled_in() < dist_in) {
+        wait(10, msec);
+    }
+}
+
+void wait_until_remaining(double rem_in)
+{
+    if (!std::isfinite(rem_in)) {
+        return;
+    }
+    while (motion_is_running() &&
+           !g_motion_cancel_req.load() &&
+           motion_remaining_in() > rem_in) {
+        wait(10, msec);
+    }
+}
+
+void wait_until_done()
+{
+    while (motion_is_running()) {
+        wait(10, msec);
+    }
+}
+
+void motion_cancel()
+{
+    g_motion_cancel_req.store(true);
+    if (g_async_task_active.load()) {
+        for (int i = 0; i < 40 && !g_async_task_exited.load(); ++i) {
+            vex::this_thread::sleep_for(5);
+        }
+        if (!g_async_task_exited.load()) {
+            g_async_task.stop();
+            g_async_task_exited.store(true);
+        }
+        g_async_task_active.store(false);
+    }
+    g_motion_running.store(false);
+    chassis.Stop(coast);
 }

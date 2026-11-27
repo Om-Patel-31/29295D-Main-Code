@@ -1,205 +1,348 @@
-#include "quintic.h" // Include quintic profile, curve, and PID declarations
+#include "quintic.h" // Include quintic/trapezoidal profile, curve, and PID declarations
 #include <algorithm> // Include std::max, std::min
-#include <cmath>     // Include math library for fabs and sqrt
+#include <cmath>     // Include math library for fabs, sqrt, isfinite
 
 // ============================================================================
 // 1. Quintic Polynomial Minimum-Jerk Trajectory Profile Implementation
 // ============================================================================
 
-// Default constructor initializing profile parameters to zero
 QuinticProfile::QuinticProfile()
-    : distance_(0.0),                                              // Initialize target displacement to zero
-      duration_(0.0),                                              // Initialize execution duration to zero
-      elapsed_(0.0)                                                // Initialize elapsed time to zero
-{                                                                  // Constructor body
-}                                                                  // End constructor
+    : distance_(0.0),
+      duration_(0.0),
+      elapsed_(0.0)
+{
+}
 
-// Configures trajectory duration and constraints from target displacement, max speed, and max acceleration
 bool QuinticProfile::Configure(double distance, double vmax, double amax)
 {
-    if (!std::isfinite(distance) || !std::isfinite(vmax) || !std::isfinite(amax) || // Verify all arguments are finite numbers
-        vmax <= 0.0 || amax <= 0.0) {                              // Max velocity and acceleration must be strictly positive
-        distance_ = 0.0;                                           // Clear distance
-        duration_ = 0.0;                                           // Clear duration
-        elapsed_ = 0.0;                                            // Clear elapsed time
-        return false;                                              // Reject invalid configuration parameters
+    if (!std::isfinite(distance) || !std::isfinite(vmax) || !std::isfinite(amax) ||
+        vmax <= 0.0 || amax <= 0.0) {
+        distance_ = 0.0;
+        duration_ = 0.0;
+        elapsed_ = 0.0;
+        return false;
     }
 
-    distance_ = distance;                                          // Store total signed displacement
-    const double abs_dist = std::fabs(distance);                   // Extract positive displacement magnitude
+    distance_ = distance;
+    const double abs_dist = std::fabs(distance);
 
-    if (abs_dist < 1e-6) {                                         // Zero-distance trajectory completes instantly
-        duration_ = 0.05;                                          // Set nominal minimum duration
-        elapsed_ = 0.0;                                            // Reset elapsed time
-        return true;                                               // Return successful configuration
+    if (abs_dist < 1e-6) {
+        duration_ = 0.05;
+        elapsed_ = 0.0;
+        return true;
     }
 
-    // Minimum duration required to satisfy peak velocity constraint: v_peak = 1.875 * L / T <= vmax
-    const double t_vel = 1.875 * abs_dist / vmax;                  // Time required to stay within velocity bound
+    // Minimum duration for velocity bound: v_peak = 1.875 · L / T ≤ v_max
+    const double t_vel = 1.875 * abs_dist / vmax;
 
-    // Minimum duration required to satisfy peak acceleration: a_peak = (10*sqrt(3)/3) * L / T^2 <= amax
-    const double t_acc = std::sqrt(5.77350269 * abs_dist / amax);  // Time required to stay within acceleration bound
+    // Minimum duration for acceleration bound: a_peak = (10√3 / 3) · L / T² ≤ a_max
+    const double t_acc = std::sqrt(5.77350269 * abs_dist / amax);
 
-    duration_ = std::max(t_vel, std::max(t_acc, 0.05));            // Select governing duration with 50ms safety floor
-    elapsed_ = 0.0;                                                // Reset elapsed time tracker
-    return true;                                                   // Profile successfully configured
+    duration_ = std::max(t_vel, std::max(t_acc, 0.05));
+    elapsed_ = 0.0;
+    return true;
 }
 
-// Samples reference position, velocity, and acceleration at a specific timestamp
 QuinticState QuinticProfile::Sample(double time) const
 {
-    if (duration_ <= 0.0 || time >= duration_) {                   // Trajectory duration elapsed or invalid
-        return {distance_, 0.0, 0.0, true};                        // Return final position with zero velocity and acceleration
+    if (duration_ <= 0.0 || time >= duration_) {
+        return {distance_, 0.0, 0.0, true};
     }
-    if (time <= 0.0) {                                             // Prior to trajectory start
-        return {0.0, 0.0, 0.0, false};                             // Return starting state at rest
+    if (time <= 0.0) {
+        return {0.0, 0.0, 0.0, false};
     }
 
-    const double tau = time / duration_;                           // Compute normalized time parameter tau in [0.0, 1.0]
-    const double tau2 = tau * tau;                                 // Compute tau squared
-    const double tau3 = tau2 * tau;                                // Compute tau cubed
-    const double tau4 = tau3 * tau;                                // Compute tau to the fourth power
-    const double tau5 = tau4 * tau;                                // Compute tau to the fifth power
+    const double tau = time / duration_;
+    const double tau2 = tau * tau;
+    const double tau3 = tau2 * tau;
+    const double tau4 = tau3 * tau;
+    const double tau5 = tau4 * tau;
 
-    // Quintic polynomial position: s(tau) = L * (10*tau^3 - 15*tau^4 + 6*tau^5)
     const double s = distance_ * (10.0 * tau3 - 15.0 * tau4 + 6.0 * tau5);
-
-    // Quintic polynomial velocity: v(tau) = (L / T) * (30*tau^2 - 60*tau^3 + 30*tau^4)
     const double v = (distance_ / duration_) * (30.0 * tau2 - 60.0 * tau3 + 30.0 * tau4);
-
-    // Quintic polynomial acceleration: a(tau) = (L / T^2) * (60*tau - 180*tau^2 + 120*tau^3)
     const double a = (distance_ / (duration_ * duration_)) * (60.0 * tau - 180.0 * tau2 + 120.0 * tau3);
 
-    return {s, v, a, false};                                       // Return sampled trajectory reference packet
+    return {s, v, a, false};
 }
 
-// Advances internal elapsed time by dt and returns the sampled reference state
 QuinticState QuinticProfile::Update(double dt)
 {
-    elapsed_ += dt;                                                // Increment internal elapsed time by timestep
-    return Sample(elapsed_);                                       // Return sampled state at updated timestamp
+    elapsed_ += dt;
+    return Sample(elapsed_);
 }
 
-// Validates whether peak trajectory acceleration can be commanded within available motor voltage limits
+// ============================================================================
+// 2. Trapezoidal / Triangular 1D Motion Profile (Non-Zero v_start / v_end)
+// ============================================================================
+
+TrapezoidalProfile::TrapezoidalProfile()
+    : distance_(0.0),
+      sign_(1.0),
+      v_start_(0.0),
+      v_end_(0.0),
+      v_peak_(0.0),
+      a_acc_(0.0),
+      a_dec_(0.0),
+      t_acc_(0.0),
+      t_cruise_(0.0),
+      t_dec_(0.0),
+      d_acc_(0.0),
+      d_cruise_(0.0),
+      duration_(0.0),
+      elapsed_(0.0)
+{
+}
+
+bool TrapezoidalProfile::Configure(double distance, double vmax, double amax,
+                                   double v_start, double v_end)
+{
+    if (!std::isfinite(distance) || !std::isfinite(vmax) || !std::isfinite(amax) ||
+        !std::isfinite(v_start) || !std::isfinite(v_end) ||
+        vmax <= 0.0 || amax <= 0.0 || v_start < 0.0 || v_end < 0.0) {
+        distance_ = 0.0;
+        duration_ = 0.0;
+        elapsed_ = 0.0;
+        return false;
+    }
+
+    distance_ = distance;
+    sign_ = (distance >= 0.0) ? 1.0 : -1.0;
+    const double L = std::fabs(distance);
+    elapsed_ = 0.0;
+
+    if (L < 1e-6) {
+        v_start_ = 0.0;
+        v_end_ = 0.0;
+        v_peak_ = 0.0;
+        a_acc_ = amax;
+        a_dec_ = amax;
+        t_acc_ = 0.0;
+        t_cruise_ = 0.0;
+        t_dec_ = 0.0;
+        d_acc_ = 0.0;
+        d_cruise_ = 0.0;
+        duration_ = 0.0;
+        return true;
+    }
+
+    const double v0 = std::min(vmax, v_start);
+    double vf = std::min(vmax, v_end);
+    a_acc_ = amax;
+    a_dec_ = amax;
+
+    // Check single-phase reachability between v₀ and vf over distance L
+    if (vf > v0 && (vf * vf - v0 * v0) / (2.0 * amax) >= L) {
+        // Pure acceleration ramp; cap vf to what is physically reachable within amax
+        vf = std::sqrt(v0 * v0 + 2.0 * amax * L);
+        v_start_ = v0;
+        v_end_ = vf;
+        v_peak_ = vf;
+        t_acc_ = (vf - v0) / amax;
+        t_cruise_ = 0.0;
+        t_dec_ = 0.0;
+        d_acc_ = L;
+        d_cruise_ = 0.0;
+        duration_ = t_acc_;
+        return true;
+    }
+
+    if (v0 > vf && (v0 * v0 - vf * vf) / (2.0 * amax) >= L) {
+        // Pure deceleration ramp; elevate a_dec_ so profile lands cleanly at (L, vf)
+        a_dec_ = (v0 * v0 - vf * vf) / (2.0 * L);
+        v_start_ = v0;
+        v_end_ = vf;
+        v_peak_ = v0;
+        t_acc_ = 0.0;
+        t_cruise_ = 0.0;
+        t_dec_ = (v0 + vf > 1e-9) ? (2.0 * L / (v0 + vf)) : 0.0;
+        d_acc_ = 0.0;
+        d_cruise_ = 0.0;
+        duration_ = t_dec_;
+        return true;
+    }
+
+    const double d_acc_full = (vmax * vmax - v0 * v0) / (2.0 * amax);
+    const double d_dec_full = (vmax * vmax - vf * vf) / (2.0 * amax);
+
+    v_start_ = v0;
+    v_end_ = vf;
+
+    if (d_acc_full + d_dec_full <= L) {
+        // Full trapezoid with cruise plateau at vmax
+        v_peak_ = vmax;
+        d_acc_ = d_acc_full;
+        d_cruise_ = L - d_acc_full - d_dec_full;
+        t_acc_ = (vmax - v0) / amax;
+        t_cruise_ = d_cruise_ / vmax;
+        t_dec_ = (vmax - vf) / amax;
+    } else {
+        // Triangular profile: peak velocity strictly below vmax
+        v_peak_ = std::sqrt(std::max(0.0, amax * L + 0.5 * (v0 * v0 + vf * vf)));
+        t_acc_ = std::max(0.0, (v_peak_ - v0) / amax);
+        t_cruise_ = 0.0;
+        t_dec_ = std::max(0.0, (v_peak_ - vf) / amax);
+        d_acc_ = v0 * t_acc_ + 0.5 * amax * t_acc_ * t_acc_;
+        d_cruise_ = 0.0;
+    }
+
+    duration_ = t_acc_ + t_cruise_ + t_dec_;
+    return true;
+}
+
+QuinticState TrapezoidalProfile::Sample(double time) const
+{
+    if (duration_ <= 0.0 || time >= duration_) {
+        return {distance_, sign_ * v_end_, 0.0, true};
+    }
+    if (time <= 0.0) {
+        double a0 = 0.0;
+        if (t_acc_ > 0.0) {
+            a0 = a_acc_;
+        } else if (t_cruise_ <= 0.0 && t_dec_ > 0.0) {
+            a0 = -a_dec_;
+        }
+        return {0.0, sign_ * v_start_, sign_ * a0, false};
+    }
+
+    double s = 0.0;
+    double v = 0.0;
+    double a = 0.0;
+
+    if (time < t_acc_) {
+        s = v_start_ * time + 0.5 * a_acc_ * time * time;
+        v = v_start_ + a_acc_ * time;
+        a = a_acc_;
+    } else if (time < t_acc_ + t_cruise_) {
+        const double dt_c = time - t_acc_;
+        s = d_acc_ + v_peak_ * dt_c;
+        v = v_peak_;
+        a = 0.0;
+    } else {
+        const double dt_d = time - (t_acc_ + t_cruise_);
+        s = d_acc_ + d_cruise_ + v_peak_ * dt_d - 0.5 * a_dec_ * dt_d * dt_d;
+        v = std::max(v_end_, v_peak_ - a_dec_ * dt_d);
+        a = -a_dec_;
+    }
+
+    return {sign_ * s, sign_ * v, sign_ * a, false};
+}
+
+QuinticState TrapezoidalProfile::Update(double dt)
+{
+    elapsed_ += dt;
+    return Sample(elapsed_);
+}
+
 bool ValidateQuinticLimits(double amax, double b0, double wc, double max_voltage)
 {
-    if (!std::isfinite(amax) || amax <= 0.0 ||                     // Validate maximum acceleration is positive
-        !std::isfinite(b0) || b0 <= 0.0 ||                         // Validate plant authority gain is positive
-        !std::isfinite(wc) || wc <= 0.0 ||                         // Validate controller bandwidth is positive
-        !std::isfinite(max_voltage) || max_voltage <= 0.0) {       // Validate maximum voltage is positive
-        return false;                                              // Reject invalid parameters
+    if (!std::isfinite(amax) || amax <= 0.0 ||
+        !std::isfinite(b0) || b0 <= 0.0 ||
+        !std::isfinite(wc) || wc <= 0.0 ||
+        !std::isfinite(max_voltage) || max_voltage <= 0.0) {
+        return false;
     }
-    // Acceleration headroom: feedforward voltage requirement (amax / b0) must not exceed 85% of battery voltage
-    const double u_ff = amax / b0;                                 // Feedforward voltage demanded by peak acceleration
-    return (u_ff <= 0.85 * max_voltage);                           // Ensure at least 15% voltage headroom remains for feedback
+    const double u_ff = amax / b0;
+    return (u_ff <= 0.85 * max_voltage);
 }
 
 // ============================================================================
-// 2. Quintic Polynomial Joystick Curve Shaper Implementation
+// 3. Quintic Polynomial Joystick Curve Shaper Implementation
 // ============================================================================
 
-// Constructor for QuinticCurve shaper: sets deadband and polynomial blending weights
 QuinticCurve::QuinticCurve(double deadband_pct, double linear_weight, double quintic_weight)
-    : deadband_(deadband_pct),                                     // Set deadband threshold
-      linear_weight_(linear_weight),                               // Set linear term weighting
-      quintic_weight_(quintic_weight)                              // Set quintic term weighting
-{                                                                  // Constructor body
-}                                                                  // End constructor
+    : deadband_(deadband_pct),
+      linear_weight_(linear_weight),
+      quintic_weight_(quintic_weight)
+{
+}
 
-// Evaluates quintic polynomial curve on a raw joystick input [-100, 100]
 double QuinticCurve::Calculate(double input_pct) const
 {
-    if (std::fabs(input_pct) < deadband_) {                        // Check if joystick is inside deadband
-        return 0.0;                                                // Return zero neutral response
+    if (std::fabs(input_pct) < deadband_) {
+        return 0.0;
     }
-    const double sign = (input_pct > 0.0) ? 1.0 : -1.0;            // Preserve input sign
-    const double max_range = 100.0 - deadband_;                    // Calculate active throw range beyond deadband
-    const double norm = (std::fabs(input_pct) - deadband_) / max_range; // Normalize deflection into [0.0, 1.0]
-    const double norm5 = norm * norm * norm * norm * norm;         // Calculate 5th power quintic response
-    const double shaped = (linear_weight_ * norm) + (quintic_weight_ * norm5); // Blend linear and quintic terms
-    return sign * shaped * 100.0;                                  // Rescale shaped deflection back to percentage
+    const double sign = (input_pct > 0.0) ? 1.0 : -1.0;
+    const double max_range = 100.0 - deadband_;
+    const double norm = (std::fabs(input_pct) - deadband_) / max_range;
+    const double norm5 = norm * norm * norm * norm * norm;
+    const double shaped = (linear_weight_ * norm) + (quintic_weight_ * norm5);
+    return sign * shaped * 100.0;
 }
 
 // ============================================================================
-// 3. Discrete PID Controller Implementation
+// 4. Discrete PID Controller Implementation
 // ============================================================================
 
-// Constructor: initializes gains, anti-windup clamp, and resets internal state
 PID::PID(double kp, double ki, double kd, double integral_max)
-    : kp_(kp),                                                     // Set proportional gain
-      ki_(ki),                                                     // Set integral gain
-      kd_(kd),                                                     // Set derivative gain
-      integral_max_(integral_max),                                 // Set maximum integral clamp
-      integral_(0.0),                                              // Clear integral accumulator
-      prev_error_(0.0),                                            // Clear previous error
-      hold_timer_(0.0),                                            // Clear settle hold timer
-      first_run_(true)                                             // Set first-run flag to suppress initial derivative spike
-{                                                                  // Constructor body
-}                                                                  // End of constructor
+    : kp_(kp),
+      ki_(ki),
+      kd_(kd),
+      integral_max_(integral_max),
+      integral_(0.0),
+      prev_error_(0.0),
+      hold_timer_(0.0),
+      first_run_(true)
+{
+}
 
-// Updates PID gains and anti-windup limit dynamically
 void PID::SetGains(double kp, double ki, double kd, double integral_max)
 {
-    kp_ = kp;                                                      // Update proportional gain
-    ki_ = ki;                                                      // Update integral gain
-    kd_ = kd;                                                      // Update derivative gain
-    integral_max_ = integral_max;                                  // Update integral clamp
+    kp_ = kp;
+    ki_ = ki;
+    kd_ = kd;
+    integral_max_ = integral_max;
 }
 
-// Resets internal accumulator and derivative history
 void PID::Reset()
 {
-    integral_ = 0.0;                                               // Clear accumulated integral
-    prev_error_ = 0.0;                                             // Clear previous cycle error
-    hold_timer_ = 0.0;                                             // Clear settle timer
-    first_run_ = true;                                             // Reset first run flag
+    integral_ = 0.0;
+    prev_error_ = 0.0;
+    hold_timer_ = 0.0;
+    first_run_ = true;
 }
 
-// Calculates PID control output given an error value and timestep dt
 double PID::Calculate(double error, double dt)
 {
-    if (!std::isfinite(error) || !std::isfinite(dt) || dt <= 0.0) { // Verify inputs are valid finite numbers
-        return 0.0;                                                // Return zero on invalid input
+    if (!std::isfinite(error) || !std::isfinite(dt) || dt <= 0.0) {
+        return 0.0;
     }
 
-    const double p_term = kp_ * error;                             // Calculate proportional term (P = kp * error)
+    const double p_term = kp_ * error;
 
-    integral_ += error * dt;                                       // Integrate error over time (Euler integration)
-    if (integral_max_ > 0.0) {                                     // Check if anti-windup clamping is enabled
-        if (integral_ > integral_max_) {                           // Integral exceeds positive clamp
-            integral_ = integral_max_;                             // Clamp to positive maximum
-        } else if (integral_ < -integral_max_) {                   // Integral exceeds negative clamp
-            integral_ = -integral_max_;                            // Clamp to negative maximum
+    integral_ += error * dt;
+    if (integral_max_ > 0.0) {
+        if (integral_ > integral_max_) {
+            integral_ = integral_max_;
+        } else if (integral_ < -integral_max_) {
+            integral_ = -integral_max_;
         }
     }
-    const double i_term = ki_ * integral_;                         // Calculate integral term (I = ki * integral)
+    const double i_term = ki_ * integral_;
 
-    double derivative = 0.0;                                       // Initialize derivative value
-    if (!first_run_) {                                             // Compute derivative only after first cycle
-        derivative = (error - prev_error_) / dt;                   // Calculate error rate of change (dE / dt)
-    } else {                                                       // First iteration
-        first_run_ = false;                                        // Clear first run flag
+    double derivative = 0.0;
+    if (!first_run_) {
+        derivative = (error - prev_error_) / dt;
+    } else {
+        first_run_ = false;
     }
-    const double d_term = kd_ * derivative;                        // Calculate derivative term (D = kd * derivative)
+    const double d_term = kd_ * derivative;
 
-    prev_error_ = error;                                           // Store current error for next cycle's derivative
+    prev_error_ = error;
 
-    return p_term + i_term + d_term;                               // Return total control signal (P + I + D)
+    return p_term + i_term + d_term;
 }
 
-// Calculates PID control output given reference target and measured feedback
 double PID::Calculate(double target, double measured, double dt)
 {
-    return Calculate(target - measured, dt);                       // Forward call using error = target - measured
+    return Calculate(target - measured, dt);
 }
 
-// Evaluates whether error has stayed within tolerance for the specified duration
 bool PID::IsSettled(double tolerance, double dt, double hold_time_s)
 {
-    if (std::fabs(prev_error_) <= tolerance) {                     // Current error is within allowable tolerance
-        hold_timer_ += dt;                                         // Accumulate settled hold time
-    } else {                                                       // Error exceeded tolerance
-        hold_timer_ = 0.0;                                         // Reset hold timer
+    if (std::fabs(prev_error_) <= tolerance) {
+        hold_timer_ += dt;
+    } else {
+        hold_timer_ = 0.0;
     }
-    return hold_timer_ >= hold_time_s;                             // Return true if error remained within bounds long enough
+    return hold_timer_ >= hold_time_s;
 }
