@@ -96,12 +96,20 @@ void update_controller_desync_alert(DesyncAlertState& st, bool has_fault)
 // ----------------------------------------------------------------------------
 void pre_auton()
 {
+    left_front.setStopping(brakeType::hold);
+    left_rear.setStopping(brakeType::hold);
+    right_front.setStopping(brakeType::hold);
+    right_rear.setStopping(brakeType::hold);
+
     g_imu_calibration_failed = false;
     if (imu.installed()) {
         imu.calibrate();
+        wait(50, msec);
         timer calib_timer;
+        calib_timer.reset();
+        const double calib_start_s = calib_timer.time(sec);
         while (imu.isCalibrating() &&
-               calib_timer.time(sec) < tuning.imu_calib_timeout_s) {
+               (calib_timer.time(sec) - calib_start_s) < tuning.imu_calib_timeout_s) {
             wait(20, msec);
         }
         if (imu.isCalibrating()) {
@@ -175,16 +183,12 @@ void usercontrol()
     chassis.ResetSlew();
 
     bool prev_btn_a = Controller.ButtonA.pressing();
-    bool prev_btn_b = Controller.ButtonB.pressing();
     bool prev_btn_y = Controller.ButtonY.pressing();
     bool prev_btn_x = Controller.ButtonX.pressing();
-    bool prev_btn_up = Controller.ButtonUp.pressing();
-    bool prev_btn_right = Controller.ButtonRight.pressing();
-    bool prev_btn_left = Controller.ButtonLeft.pressing();
-    bool prev_btn_down = Controller.ButtonDown.pressing();
 
     DesyncAlertState desync_alert;
     timer loop_timer;
+    loop_timer.reset();
     double prev_t = loop_timer.time(sec);
 
     while (true) {
@@ -197,22 +201,19 @@ void usercontrol()
             dt = 0.050;
         }
 
-        // 1. Drivetrain: anti-tip height-scaled arcade/curvature
+        // 1. Drivetrain: anti-tip height-scaled arcade/curvature, hold braking at neutral
         const double fwd_raw = Controller.Axis3.position(percent);
         const double turn_raw = Controller.Axis1.position(percent);
         const double lift_h = lift_normalized_height();
         chassis.Arcade(fwd_raw, turn_raw, dt, lift_h);
 
-        // 2. Rising-edge driver mode, pneumatic clamp toggle & fault-clear buttons
+        // 2. Rising-edge pneumatic clamp toggle & fault-clear buttons
         const bool btn_a = Controller.ButtonA.pressing();
-        const bool btn_b = Controller.ButtonB.pressing();
         const bool btn_y = Controller.ButtonY.pressing();
         const bool btn_x = Controller.ButtonX.pressing();
+
         if (btn_a && !prev_btn_a) {
             clamp_toggle();
-        }
-        if (btn_b && !prev_btn_b) {
-            chassis.SetHoldMode(!chassis.IsHoldMode());
         }
         if (btn_y && !prev_btn_y) {
             chassis.SetCurvatureDrive(!chassis.IsCurvatureDrive());
@@ -221,56 +222,28 @@ void usercontrol()
             lift_clear_fault();
         }
         prev_btn_a = btn_a;
-        prev_btn_b = btn_b;
         prev_btn_y = btn_y;
         prev_btn_x = btn_x;
 
-        // 3. Physics-Modeled ADRC Cascade Lift (2x 18:1 + Rotation):
-        //    Presets (D-pad) + Manual override (R1/R2)
-        const bool btn_up = Controller.ButtonUp.pressing();
-        const bool btn_right = Controller.ButtonRight.pressing();
-        const bool btn_left = Controller.ButtonLeft.pressing();
-        const bool btn_down = Controller.ButtonDown.pressing();
+        // 3. Manual lift and chainbar control
+        const bool cb_manual_up = Controller.ButtonR1.pressing();
+        const bool cb_manual_down = Controller.ButtonR2.pressing();
+        const bool lift_manual_up = Controller.ButtonL1.pressing();
+        const bool lift_manual_down = Controller.ButtonL2.pressing();
 
-        bool preset_triggered = false;
-        if (btn_up && !prev_btn_up) {
-            lift_to(LiftPreset::High);
-            preset_triggered = true;
-        } else if (btn_right && !prev_btn_right) {
-            lift_to(LiftPreset::Mid);
-            preset_triggered = true;
-        } else if (btn_left && !prev_btn_left) {
-            lift_to(LiftPreset::Low);
-            preset_triggered = true;
-        } else if (btn_down && !prev_btn_down) {
-            lift_to(LiftPreset::Stow);
-            preset_triggered = true;
-        }
-        prev_btn_up = btn_up;
-        prev_btn_right = btn_right;
-        prev_btn_left = btn_left;
-        prev_btn_down = btn_down;
-
-        const double lift_manual_v = tuning.max_voltage;
-        if (Controller.ButtonR1.pressing()) {
-            lift_manual_voltage(lift_manual_v);
-        } else if (Controller.ButtonR2.pressing()) {
-            lift_manual_voltage(-lift_manual_v);
-        } else if (!preset_triggered && lift_state() == LiftState::Manual) {
+        if (lift_manual_up != lift_manual_down) {
+            lift_manual_voltage(lift_manual_up ? tuning.max_voltage : -tuning.max_voltage);
+        } else if (lift_state() == LiftState::Manual) {
             lift_stop_hold();
         }
 
-        // 4. ADRC Chainbar (1x 18:1 + Rotation): L1 up / L2 down, release holds angle
-        const double cb_manual_v = tuning.chainbar_manual_voltage;
-        if (Controller.ButtonL1.pressing()) {
-            chainbar_manual_voltage(cb_manual_v);
-        } else if (Controller.ButtonL2.pressing()) {
-            chainbar_manual_voltage(-cb_manual_v);
+        if (cb_manual_up != cb_manual_down) {
+            chainbar_spin(cb_manual_up ? tuning.chainbar_manual_voltage : -tuning.chainbar_manual_voltage);
         } else if (chainbar_state() == ChainbarState::Manual) {
-            chainbar_stop_hold();
+            chainbar_stop();
         }
 
-        // 5. Non-blocking throttled Controller alert on cascade lift desync fault
+        // 4. Non-blocking throttled Controller alert on cascade lift desync fault
         update_controller_desync_alert(desync_alert, lift_has_desync_fault());
 
         wait(10, msec);
@@ -282,15 +255,16 @@ void usercontrol()
 // ----------------------------------------------------------------------------
 int main()
 {
+    pre_auton();
+
     Competition.autonomous(autonomous);
     Competition.drivercontrol(usercontrol);
 
-    pre_auton();
-
     while (true) {
-        // Safely disable background subsystems & cancel async motions whenever the
-        // VEX Field Controller puts the robot in Disabled state (prevents ESO windup)
-        if (!Competition.isEnabled()) {
+        // Safely disable background subsystems & cancel async motions whenever a
+        // competition switch or field controller explicitly disables the robot.
+        if ((Competition.isCompetitionSwitch() || Competition.isFieldControl()) &&
+            !Competition.isEnabled()) {
             if (subsystems_is_enabled()) {
                 subsystems_set_enabled(false);
             }

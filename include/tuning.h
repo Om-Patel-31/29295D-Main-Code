@@ -13,7 +13,7 @@
 //   - Trajectory profile constraints (speed, acceleration, lateral limits)
 //   - Cross-track, boomerang & RAMSETE path following parameters
 //   - Dual-tier settle, early exit, and velocity-stall exit criteria
-//   - Physics-modeled ADRC cascade lift, ADRC chainbar & pneumatic stack clamp
+//   - Physics-modeled ADRC cascade lift, PD chainbar & pneumatic stack clamp
 //   - Hardware system safety limits
 //
 // All user-facing values are entered in standard competition units:
@@ -39,7 +39,6 @@ public:
     double driver_slew_raised_scale;    // Slew multiplier when lift is raised (anti-tip)
     double driver_speed_raised_scale;   // Max throttle scale when lift is raised (anti-tip)
     bool driver_use_curvature;          // true = Cheesy/curvature drive, false = quintic arcade
-    double driver_active_brake_max_v;   // Optional LADRC active brake max voltage (Volts, 0 = disabled)
 
     // ---- 3. Linear LADRC & ESO Parameters (Drive/Longitudinal) ----
     double drive_b0;                    // Drivetrain linear acceleration authority b₀ (in/s² per Volt)
@@ -59,6 +58,8 @@ public:
     double drive_max_jerk;              // Bounded peak jerk rating for profile diagnostics (in/s³)
     double min_turn_radius_in;          // Minimum allowable turn radius for Bezier curves (inches)
     double max_lateral_accel;           // Maximum allowable centripetal lateral acceleration on curves (in/s²)
+    double bdrive_accel_scale;          // Acceleration scale factor for bdrive() launch (0.45 = smoother curved accel)
+    double bdrive_decel_scale;          // Deceleration scale factor for bdrive() stopping (0.5 = 50% softer stop)
 
     // ---- 6. Turn-In-Place Profile Limits ----
     double turn_max_speed;              // Maximum angular velocity for turns (°/s)
@@ -88,7 +89,7 @@ public:
     double motion_timeout_margin_s;     // Extra safety margin added to planned duration (seconds)
     bool chain_motions;                 // true = moves hand off without braking/settling; only sdrive() brakes
 
-    // ---- 9. Manipulator Tuning (2x 18:1 Cascade Lift, 1x 18:1 Chainbar & Pneumatic Clamp) ----
+    // ---- 9. Manipulator Tuning (2x 18:1 Cascade Lift, 2x 5.5W Chainbar & Pneumatic Clamp) ----
     bool cascade_rotation_reversed;     // Reverse cascade rotation sensor sign if mounted oppositely
     double cascade_rotation_ratio;      // Scale multiplier from cascade rotation sensor degrees to control degrees
     double lift_b0;                     // Lift angular acceleration authority b₀ (°/s² per Volt)
@@ -103,28 +104,39 @@ public:
     double lift_max_deg;                // Lift upper soft limit (degrees)
     double lift_desync_deg;             // Max allowed left-right lift motor divergence before fault (°)
     double lift_max_disturb;            // Lift ESO disturbance acceleration clamp (°/s²)
+    double lift_stage_0_deg;            // Cascade stage 0 / base (Stow) target angle (°)
+    double lift_stage_1_deg;            // Cascade stage 1 (Low) target angle (°)
+    double lift_stage_2_deg;            // Cascade stage 2 (Mid) target angle (°)
+    double lift_stage_3_deg;            // Cascade stage 3 (High) target angle (°)
+    double lift_stage_4_deg;            // Cascade stage 4 (Top / Scoring Stage 6) target angle (°)
+    double lift_down_double_tap_s;      // Max interval between two DOWN presses to drop to base stage (seconds)
+    double scoring_release_delay_s;     // Delay after clamp solenoid opens before chainbar returns to 0 deg (seconds)
 
     bool chainbar_rotation_reversed;    // Reverse chainbar rotation sensor sign if mounted oppositely
     double chainbar_rotation_ratio;     // Scale multiplier from chainbar rotation sensor degrees to control degrees
-    double chainbar_b0;                 // Chainbar angular acceleration authority b₀ (°/s² per Volt)
+    double chainbar_b0;                 // Chainbar angular acceleration authority b₀ (°/s² per Volt) for 2x 5.5W
     double chainbar_settle_time_s;      // Chainbar LADRC desired settling time (seconds)
     double chainbar_eso_ratio;          // Chainbar ESO bandwidth ratio (ω₀ / ω_c)
-    double chainbar_kG;                 // Chainbar gravity compensation feedforward (Volts)
-    double chainbar_kS;                 // Chainbar static friction compensation feedforward (Volts)
+    double chainbar_kG;                 // Chainbar gravity compensation feedforward peak (Volts)
+    double chainbar_kS;                 // Chainbar static friction feedforward (Volts)
     double chainbar_kV;                 // Chainbar velocity/back-EMF feedforward (V / (°/s))
-    double chainbar_max_vel_deg_s;      // Chainbar maximum profile velocity (°/s)
-    double chainbar_max_accel_deg_s2;   // Chainbar maximum profile acceleration (°/s²)
+    double chainbar_max_vel_deg_s;      // Chainbar trapezoidal profile cruise velocity (°/s)
+    double chainbar_max_accel_deg_s2;   // Chainbar trapezoidal profile acceleration (°/s²)
+    double chainbar_max_disturb;        // Chainbar ESO disturbance acceleration clamp (°/s²)
     double chainbar_min_deg;            // Chainbar lower soft limit (degrees)
     double chainbar_max_deg;            // Chainbar upper soft limit (degrees)
-    double chainbar_max_disturb;        // Chainbar ESO disturbance acceleration clamp (°/s²)
     double chainbar_max_voltage;        // Chainbar max command voltage (Volts)
     double chainbar_manual_voltage;     // Chainbar manual L1/L2 drive voltage (Volts)
+    double chainbar_pos_tol_deg;        // Chainbar position settle tolerance (degrees)
+    double chainbar_home_deg;           // Chainbar home / stow preset angle (degrees)
+    double chainbar_score_deg;          // Chainbar score preset angle (degrees)
 
     bool clamp_extended_is_closed;      // True if solenoid HIGH (true) clamps onto the stack
 
     // ---- 10. Localization & System Hardware Limits ----
     bool use_distance_localization;     // Optional distance-sensor wall reset toggle (false = disabled)
     bool use_mcl;                       // Optional Monte Carlo Localization toggle (false = disabled)
+    bool enable_auton_telemetry;        // Optional SD-card telemetry during autonomous (false = disabled)
     double max_voltage;                 // Maximum allowable motor command voltage (Volts, normally 12.0)
     double control_hz;                  // Nominal control loop execution rate (Hz)
     double imu_calib_timeout_s;         // Inertial sensor calibration timeout (seconds)
@@ -158,6 +170,18 @@ public:
     double j_max_mm_s3() const { return drive_max_jerk * 25.4; }
     double min_turn_radius_mm() const { return min_turn_radius_in * 25.4; }
     double lateral_accel_max_mm() const { return max_lateral_accel * 25.4; }
+    double bdrive_a_max_mm_s2() const {
+        const double scale = (std::isfinite(bdrive_accel_scale) && bdrive_accel_scale > 0.0)
+                                 ? bdrive_accel_scale
+                                 : 1.0;
+        return a_max_mm_s2() * scale;
+    }
+    double bdrive_a_dec_mm_s2() const {
+        const double scale = (std::isfinite(bdrive_decel_scale) && bdrive_decel_scale > 0.0)
+                                 ? bdrive_decel_scale
+                                 : 1.0;
+        return a_max_mm_s2() * scale;
+    }
 
     double turn_v_max_rad_s() const { return turn_max_speed * (3.14159265358979323846 / 180.0); }
     double turn_a_max_rad_s2() const { return turn_max_accel * (3.14159265358979323846 / 180.0); }

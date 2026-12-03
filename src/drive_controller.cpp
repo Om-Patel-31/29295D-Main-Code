@@ -65,6 +65,21 @@ DriveVoltages MixAngularPriority(double u_long, double u_turn, double voltage_li
     return {long_applied + turn_applied, long_applied - turn_applied};
 }
 
+double BatteryHeadroomScale(double supply_voltage, double nominal_voltage, double min_scale)
+{
+    if (!std::isfinite(supply_voltage) || supply_voltage <= 0.0 ||
+        !std::isfinite(nominal_voltage) || nominal_voltage <= 0.0) {
+        return 1.0;
+    }
+    const double lo = (std::isfinite(min_scale) && min_scale > 0.0 && min_scale <= 1.0)
+                          ? min_scale
+                          : 0.45;
+    const double ratio = supply_voltage / nominal_voltage;
+    if (ratio < lo) return lo;
+    if (ratio > 1.0) return 1.0;
+    return ratio;
+}
+
 // ============================================================================
 // MotionExitParams & MotionExitMonitor
 // ============================================================================
@@ -289,7 +304,9 @@ void DriveController::SetStallExit(bool enable)
 bool DriveController::StartPath(const BezierPath& path, const Pose2& measured,
                                 double vmax, double amax,
                                 double v_start, double v_end,
-                                bool use_curvature_profile)
+                                bool use_curvature_profile,
+                                double a_dec,
+                                double supply_voltage)
 {
     active_ = false;
     faulted_ = false;
@@ -298,6 +315,7 @@ bool DriveController::StartPath(const BezierPath& path, const Pose2& measured,
 
     if (!path.valid() ||
         !std::isfinite(amax) || amax <= 0.0 ||
+        !std::isfinite(a_dec) ||
         !std::isfinite(vmax) || vmax <= 0.0 ||
         !std::isfinite(v_start) || v_start < 0.0 ||
         !std::isfinite(v_end) || v_end < 0.0 ||
@@ -307,8 +325,19 @@ bool DriveController::StartPath(const BezierPath& path, const Pose2& measured,
         return false;
     }
 
-    if (!ValidateQuinticLimits(amax, longitudinal_.input_gain(),
-                               longitudinal_.bandwidth(), tuning.max_voltage)) {
+    const double v_avail = (std::isfinite(supply_voltage) && supply_voltage > 0.0)
+                               ? AvailableDriveVoltage(supply_voltage)
+                               : tuning.max_voltage;
+    const double batt_scale = BatteryHeadroomScale(v_avail, tuning.max_voltage);
+    const double eff_vmax = vmax * batt_scale;
+    const double eff_amax = amax * batt_scale;
+    const double eff_adec = (a_dec > 0.0) ? (a_dec * batt_scale) : a_dec;
+    const double eff_v_start = std::min(v_start, eff_vmax);
+    const double eff_v_end = std::min(v_end, eff_vmax);
+
+    if (!ValidateQuinticLimits(eff_adec > 0.0 ? std::max(eff_amax, eff_adec) : eff_amax,
+                               longitudinal_.input_gain(),
+                               longitudinal_.bandwidth(), v_avail)) {
         return false;
     }
 
@@ -318,15 +347,15 @@ bool DriveController::StartPath(const BezierPath& path, const Pose2& measured,
     const double kappa = path_.max_curvature();
     const double curvature_limit = kappa > 0.0
                                        ? std::sqrt(tuning.lateral_accel_max_mm() / kappa)
-                                       : vmax;
-    const double effective_vmax = std::min(vmax, curvature_limit);
-    const bool quintic_ok = profile_.Configure(path_.length(), effective_vmax, amax);
+                                       : eff_vmax;
+    const double effective_vmax = std::min(eff_vmax, curvature_limit);
+    const bool quintic_ok = profile_.Configure(path_.length(), effective_vmax, eff_amax);
 
     // Build per-sample curvature-limited velocity profile (supports v_start / v_end chaining)
     use_curvature_profile_ = false;
     if (use_curvature_profile) {
-        if (path_.BuildVelocityProfile(vmax, amax, tuning.lateral_accel_max_mm(),
-                                       tuning.track_width_mm(), v_start, v_end)) {
+        if (path_.BuildVelocityProfile(eff_vmax, eff_amax, tuning.lateral_accel_max_mm(),
+                                       tuning.track_width_mm(), eff_v_start, eff_v_end, eff_adec)) {
             use_curvature_profile_ = true;
         }
     }
@@ -343,14 +372,14 @@ bool DriveController::StartPath(const BezierPath& path, const Pose2& measured,
     const double projected = path_.ProjectDistance({measured.x, measured.y});
     const double s0 = std::max(0.0, std::min(path_.length(), projected));
     const double heading_reference = path_.HeadingAt(s0);
-    const double omega0 = v_start * path_.CurvatureAt(s0);
+    const double omega0 = eff_v_start * path_.CurvatureAt(s0);
 
-    longitudinal_.Reset(s0, v_start);
+    longitudinal_.Reset(s0, eff_v_start);
     heading_.Reset(WrapToNear(measured.heading, heading_reference), omega0);
     longitudinal_.SetAppliedInput(0.0);
     heading_.SetAppliedInput(0.0);
     prev_measured_s_ = s0;
-    measured_vel_filtered_ = v_start;
+    measured_vel_filtered_ = eff_v_start;
     has_prev_measured_s_ = true;
     return true;
 }
@@ -370,6 +399,30 @@ void DriveController::Reset(const Pose2& p)
     exit_reason_ = MotionExitReason::None;
     active_ = false;
     faulted_ = false;
+}
+
+void DriveController::SyncFromTuning()
+{
+    longitudinal_ = Ladrc2(tuning.drive_wc(), tuning.drive_b0_mm(),
+                           tuning.drive_wo(), tuning.drive_max_disturb_mm());
+    heading_ = Ladrc2(tuning.turn_wc(), tuning.turn_b0_rad(),
+                      tuning.turn_wo(), tuning.turn_max_disturb_rad());
+    exit_params_ = MotionExitParams();
+    exit_monitor_.Reset(exit_params_);
+    mode_ = DriveMode::Idle;
+    exit_reason_ = MotionExitReason::None;
+    elapsed_ = 0.0;
+    prev_measured_s_ = 0.0;
+    measured_vel_filtered_ = 0.0;
+    has_prev_measured_s_ = false;
+    use_curvature_profile_ = true;
+    active_ = false;
+    faulted_ = false;
+}
+
+void DriveController::SetLongitudinalGains(double wc, double b0, double wo, double max_disturb)
+{
+    longitudinal_ = Ladrc2(wc, b0, wo, max_disturb);
 }
 
 double DriveController::planned_duration() const
@@ -554,10 +607,13 @@ RamseteOutput RamseteController::Calculate(const Pose2& current_mm,
     out.left_mm_s = out.v_mm_s + half_w_omega;
     out.right_mm_s = out.v_mm_s - half_w_omega;
 
-    // Convert to voltages with angular-priority desaturation
+    // Convert to voltages using nominal motor calibration voltage, then clamp to live battery headroom
+    const double v_nom = (std::isfinite(tuning.max_voltage) && tuning.max_voltage > 0.0)
+                             ? tuning.max_voltage
+                             : 12.0;
     const double v_lim = AvailableDriveVoltage(voltage_limit);
-    const double u_long = (out.v_mm_s / max_speed_mm_s) * v_lim;
-    const double u_turn = (half_w_omega / max_speed_mm_s) * v_lim;
+    const double u_long = (out.v_mm_s / max_speed_mm_s) * v_nom;
+    const double u_turn = (half_w_omega / max_speed_mm_s) * v_nom;
     out.volts = MixAngularPriority(u_long, u_turn, v_lim);
 
     return out;

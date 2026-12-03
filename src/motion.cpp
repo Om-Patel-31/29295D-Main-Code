@@ -1,4 +1,5 @@
 #include "motion.h"
+#include "autons.h"
 #include "drivetrain.h"
 #include "robot.h"
 #include "subsystems.h"
@@ -59,6 +60,12 @@ DistanceSensorMount g_distance_mounts[kMaxDistanceSensors] = {
     {0.0, 0.0, 0.0, false}
 };
 Pose2 g_mcl_prev_odom = {0.0, 0.0, 0.0};
+
+// File-scope static motion buffers (in BSS, never on small V5 task stacks)
+BezierPath g_motion_path;
+DriveController g_motion_drive_ctrl;
+BezierPath g_ramsete_path;
+TelemetrySample g_motion_sample;
 
 // ============================================================================
 // Async Motion Runner & Progress Tracking State
@@ -190,19 +197,22 @@ double imu_scale()
 // falling back to differential wheel encoders if IMU is unavailable or calibrating.
 double imu_heading_rad()
 {
-    if (imu.installed() && !imu.isCalibrating()) {
+    if (!g_imu_calibration_failed && imu.installed() && !imu.isCalibrating()) {
         const double raw_deg = imu.rotation(degrees);
         if (std::isfinite(raw_deg)) {
             return raw_deg * imu_scale() * kDegToRad;
         }
     }
-    return (average_left_mm() - average_right_mm()) / std::max(1.0, tuning.track_width_mm());
+    if (has_left_drive_motor() && has_right_drive_motor()) {
+        return (average_left_mm() - average_right_mm()) / std::max(1.0, tuning.track_width_mm());
+    }
+    return 0.0;
 }
 
 // Reads inertial angular velocity in rad/s with IMU scale factor, returning 0.0 if unavailable.
 double imu_rate_rad_s()
 {
-    if (imu.installed() && !imu.isCalibrating()) {
+    if (!g_imu_calibration_failed && imu.installed() && !imu.isCalibrating()) {
         const double raw_dps = imu.gyroRate(zaxis, dps);
         if (std::isfinite(raw_dps)) {
             return raw_dps * imu_scale() * kDegToRad;
@@ -324,12 +334,12 @@ void log_extended_telemetry(const TelemetrySample& sample, double actual_dt_s)
 
 bool follow_path_impl(double dx, double dy, double end_heading_rad,
                       double speed_pct, double timeout_s,
-                      double early_exit_in, double v_start_in_s, double v_end_in_s)
+                      double early_exit_in, double v_start_in_s, double v_end_in_s,
+                      double a_max_mm_s2 = -1.0, double a_dec_mm_s2 = -1.0)
 {
     const bool reverse = dx < 0.0;
-    BezierPath path;
-    if (!path.Configure(reverse ? -dx : dx, reverse ? -dy : dy,
-                        end_heading_rad, tuning.min_turn_radius_mm())) {
+    if (!g_motion_path.Configure(reverse ? -dx : dx, reverse ? -dy : dy,
+                                 end_heading_rad, tuning.min_turn_radius_mm())) {
         show_failure("Auton path invalid");
         return false;
     }
@@ -340,32 +350,46 @@ bool follow_path_impl(double dx, double dy, double end_heading_rad,
     const Pose2 start_global = get_pose();
     const Pose2 start_path = to_path_frame(global_to_local_frame(start_global, start_global), reverse);
 
-    DriveController controller;
+    g_motion_drive_ctrl.SyncFromTuning();
+    const bool is_curve = (std::fabs(dy) > 1e-6) || (std::fabs(end_heading_rad) > 1e-6);
+    if (is_curve) {
+        const double curve_wc = 4.0 / (tuning.drive_settle_time * 1.8);
+        const double curve_b0 = tuning.drive_b0_mm() * 1.5;
+        const double curve_wo = curve_wc * 3.5;
+        g_motion_drive_ctrl.SetLongitudinalGains(curve_wc, curve_b0, curve_wo,
+                                                 tuning.drive_max_disturb_mm());
+    }
     MotionExitParams exit_params = MotionExitParams::FromTuning();
-    controller.SetExitParams(exit_params);
-    controller.SetEarlyExit(std::max(0.0, std::isfinite(early_exit_in) ? early_exit_in : 0.0) * kMmPerIn,
-                            0.0);
-    controller.SetStallExit(true);
+    g_motion_drive_ctrl.SetExitParams(exit_params);
+    g_motion_drive_ctrl.SetEarlyExit(std::max(0.0, std::isfinite(early_exit_in) ? early_exit_in : 0.0) * kMmPerIn,
+                                     0.0);
+    g_motion_drive_ctrl.SetStallExit(true);
 
     const double v_max = tuning.v_max_mm_s() * speed_scale(speed_pct);
+    const double a_max = (std::isfinite(a_max_mm_s2) && a_max_mm_s2 > 0.0)
+                             ? a_max_mm_s2
+                             : tuning.a_max_mm_s2();
     const double v_start = std::max(0.0, std::isfinite(v_start_in_s) ? v_start_in_s : 0.0) * kMmPerIn;
     const double v_end = std::max(0.0, std::isfinite(v_end_in_s) ? v_end_in_s : 0.0) * kMmPerIn;
 
-    if (!controller.StartPath(path, start_path, v_max, tuning.a_max_mm_s2(),
-                              v_start, v_end, true)) {
+    if (!g_motion_drive_ctrl.StartPath(g_motion_path, start_path, v_max, a_max,
+                                       v_start, v_end, true, a_dec_mm_s2,
+                                       available_voltage())) {
         show_failure("Auton drive limits invalid");
         return false;
     }
 
-    const double path_len_in = path.length() / kMmPerIn;
+    const double path_len_in = g_motion_path.length() / kMmPerIn;
     set_motion_progress(0.0, path_len_in);
 
     const unsigned int log_segment = TelemetryBeginSegment();
-    const double limit_s = timeout_for(timeout_s, controller.planned_duration());
+    const double limit_s = timeout_for(timeout_s, g_motion_drive_ctrl.planned_duration());
     timer clock;
-    double last_s = clock.time(sec);
+    clock.reset();
+    const double start_s = clock.time(sec);
+    double last_s = start_s;
 
-    while (controller.active() && clock.time(sec) < limit_s) {
+    while (g_motion_drive_ctrl.active() && (clock.time(sec) - start_s) < limit_s) {
         if (g_motion_cancel_req.load()) {
             stop_drive();
             return false;
@@ -378,10 +402,10 @@ bool follow_path_impl(double dx, double dy, double end_heading_rad,
 
         const Pose2 global_pose = get_pose();
         const Pose2 pose = to_path_frame(global_to_local_frame(global_pose, start_global), reverse);
-        const double sample_profile_time = controller.elapsed();
-        const DriveVoltages out = controller.Update(dt, pose, available_voltage());
+        const double sample_profile_time = g_motion_drive_ctrl.elapsed();
+        const DriveVoltages out = g_motion_drive_ctrl.Update(dt, pose, available_voltage());
 
-        if (controller.faulted()) {
+        if (g_motion_drive_ctrl.faulted()) {
             show_failure("Auton drive fault");
             return false;
         }
@@ -389,38 +413,38 @@ bool follow_path_impl(double dx, double dy, double end_heading_rad,
         if (reverse) set_drive(-out.right, -out.left);
         else set_drive(out.left, out.right);
 
-        const double measured_s = MeasurePathDistance(path, {pose.x, pose.y});
-        set_motion_progress(measured_s / kMmPerIn, (path.length() - measured_s) / kMmPerIn);
+        const double measured_s = MeasurePathDistance(g_motion_path, {pose.x, pose.y});
+        set_motion_progress(measured_s / kMmPerIn, (g_motion_path.length() - measured_s) / kMmPerIn);
 
         if (TelemetryActive()) {
-            const QuinticState ref = controller.SampleReference(sample_profile_time);
-            const Point2 ref_point = path.PointAt(ref.position);
-            const double ref_heading = path.HeadingAt(ref.position);
-            const Point2 closest = path.PointAt(path.ProjectDistance({pose.x, pose.y}));
+            const QuinticState ref = g_motion_drive_ctrl.SampleReference(sample_profile_time);
+            const Point2 ref_point = g_motion_path.PointAt(ref.position);
+            const double ref_heading = g_motion_path.HeadingAt(ref.position);
+            const Point2 closest = g_motion_path.PointAt(g_motion_path.ProjectDistance({pose.x, pose.y}));
             const double cross_track = -(pose.x - closest.x) * std::sin(ref_heading) +
                                        (pose.y - closest.y) * std::cos(ref_heading);
             const double left_applied = reverse ? -out.right : out.left;
             const double right_applied = reverse ? -out.left : out.right;
-            TelemetrySample sample = {
+            g_motion_sample = {
                 log_segment, "drive", true, TelemetryTime(), "in",
                 ref.position / kMmPerIn, measured_s / kMmPerIn,
                 ref.velocity / kMmPerIn,
-                controller.longitudinal_velocity_estimate() / kMmPerIn,
+                g_motion_drive_ctrl.longitudinal_velocity_estimate() / kMmPerIn,
                 ref.acceleration / kMmPerIn,
-                controller.longitudinal_disturbance_estimate() / kMmPerIn,
-                "in/s", "in/s^2", controller.longitudinal_output(),
-                Brain.Battery.voltage(volt), left_applied, right_applied,
+                g_motion_drive_ctrl.longitudinal_disturbance_estimate() / kMmPerIn,
+                "in/s", "in/s^2", g_motion_drive_ctrl.longitudinal_output(),
+                available_voltage(), left_applied, right_applied,
                 ref_heading / kDegToRad, pose.heading / kDegToRad,
                 ref_point.x / kMmPerIn, ref_point.y / kMmPerIn,
                 pose.x / kMmPerIn, pose.y / kMmPerIn,
                 cross_track / kMmPerIn,
                 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u
             };
-            log_extended_telemetry(sample, dt);
+            log_extended_telemetry(g_motion_sample, dt);
         }
     }
 
-    if (controller.active()) {
+    if (g_motion_drive_ctrl.active()) {
         show_failure("Auton drive timeout");
         return false;
     }
@@ -446,10 +470,11 @@ bool turn_by_impl(double angle_rad, double speed_pct, double timeout_s, double e
         return true;
     }
 
+    const double batt_scale = BatteryHeadroomScale(available_voltage(), tuning.max_voltage);
     QuinticProfile profile;
     if (!profile.Configure(angle_rad,
-                           tuning.turn_v_max_rad_s() * speed_scale(speed_pct),
-                           tuning.turn_a_max_rad_s2())) {
+                           tuning.turn_v_max_rad_s() * speed_scale(speed_pct) * batt_scale,
+                           tuning.turn_a_max_rad_s2() * batt_scale)) {
         show_failure("Auton turn profile invalid");
         return false;
     }
@@ -477,9 +502,11 @@ bool turn_by_impl(double angle_rad, double speed_pct, double timeout_s, double e
     const unsigned int log_segment = TelemetryBeginSegment();
     const double limit_s = timeout_for(timeout_s, profile.duration());
     timer clock;
-    double last_s = clock.time(sec);
+    clock.reset();
+    const double start_s = clock.time(sec);
+    double last_s = start_s;
 
-    while (clock.time(sec) < limit_s) {
+    while ((clock.time(sec) - start_s) < limit_s) {
         if (g_motion_cancel_req.load()) {
             stop_drive();
             return false;
@@ -521,8 +548,8 @@ bool turn_by_impl(double angle_rad, double speed_pct, double timeout_s, double e
             const double measured_deg = (measured - start) / kDegToRad;
             const double measured_heading_deg = measured / kDegToRad;
             const double ref_deg = (start + ref.position) / kDegToRad;
-            const double battery = Brain.Battery.voltage(volt);
-            TelemetrySample sample = {
+            const double battery = available_voltage();
+            g_motion_sample = {
                 log_segment, "turn", false, TelemetryTime(), "deg",
                 ref.position / kDegToRad, measured_deg, ref.velocity / kDegToRad,
                 heading.velocity_estimate() / kDegToRad,
@@ -531,7 +558,7 @@ bool turn_by_impl(double angle_rad, double speed_pct, double timeout_s, double e
                 ref_deg, measured_heading_deg, 0.0, 0.0, 0.0, 0.0, 0.0,
                 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u
             };
-            log_extended_telemetry(sample, dt);
+            log_extended_telemetry(g_motion_sample, dt);
         }
 
         if (!profile_done) {
@@ -577,10 +604,11 @@ bool move_to_point_impl(double x_in, double y_in, bool reversed,
         return true;
     }
 
-    const double v_max_mm_s = (std::isfinite(max_vel_in_s) && max_vel_in_s > 0.0)
-                                  ? std::min(tuning.v_max_mm_s(), max_vel_in_s * kMmPerIn)
-                                  : tuning.v_max_mm_s();
-    const double a_max_mm_s2 = std::max(100.0, tuning.a_max_mm_s2());
+    const double batt_scale = BatteryHeadroomScale(available_voltage(), tuning.max_voltage);
+    const double v_max_mm_s = ((std::isfinite(max_vel_in_s) && max_vel_in_s > 0.0)
+                                   ? std::min(tuning.v_max_mm_s(), max_vel_in_s * kMmPerIn)
+                                   : tuning.v_max_mm_s()) * batt_scale;
+    const double a_max_mm_s2 = std::max(100.0, tuning.a_max_mm_s2() * batt_scale);
     const double planned_s = (d0_mm / std::max(100.0, v_max_mm_s)) + 1.5;
     const double limit_s = (std::isfinite(timeout_s) && timeout_s > 0.0)
                                ? timeout_s
@@ -616,9 +644,11 @@ bool move_to_point_impl(double x_in, double y_in, bool reversed,
 
     const unsigned int log_segment = TelemetryBeginSegment();
     timer clock;
-    double last_s = clock.time(sec);
+    clock.reset();
+    const double start_s = clock.time(sec);
+    double last_s = start_s;
 
-    while (clock.time(sec) < limit_s) {
+    while ((clock.time(sec) - start_s) < limit_s) {
         if (g_motion_cancel_req.load()) {
             stop_drive();
             return false;
@@ -697,7 +727,9 @@ bool move_to_point_impl(double x_in, double y_in, bool reversed,
         }
 
         const double v_limit = available_voltage();
-        const double vel_v_cap = v_limit * ClampDouble(v_max_mm_s / std::max(1.0, tuning.v_max_mm_s()), 0.1, 1.0);
+        const double vel_v_cap = std::min(
+            v_limit,
+            tuning.max_voltage * ClampDouble(v_max_mm_s / std::max(1.0, tuning.v_max_mm_s()), 0.1, 1.0));
         u_lat = ClampDouble(u_lat, -vel_v_cap, vel_v_cap);
 
         const double u_long = reversed ? -u_lat : u_lat;
@@ -716,19 +748,19 @@ bool move_to_point_impl(double x_in, double y_in, bool reversed,
         set_motion_progress(std::max(0.0, (d0_mm - dist) / kMmPerIn), dist / kMmPerIn);
 
         if (TelemetryActive()) {
-            TelemetrySample sample = {
+            g_motion_sample = {
                 log_segment, "mtp", true, TelemetryTime(), "in",
                 (d0_mm + ref_pos) / kMmPerIn, (d0_mm - dist) / kMmPerIn,
                 ref_vel / kMmPerIn, lat_ctrl.velocity_estimate() / kMmPerIn,
                 ref_acc / kMmPerIn, lat_ctrl.disturbance() / kMmPerIn,
-                "in/s", "in/s^2", u_long, Brain.Battery.voltage(volt),
+                "in/s", "in/s^2", u_long, available_voltage(),
                 out.left, out.right,
                 target_near / kDegToRad, cur.heading / kDegToRad,
                 x_in, y_in, cur.x / kMmPerIn, cur.y / kMmPerIn,
                 0.0,
                 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u
             };
-            log_extended_telemetry(sample, dt);
+            log_extended_telemetry(g_motion_sample, dt);
         }
 
         const bool near_target = (dist <= close_radius_mm) || (std::fabs(ref_pos) <= 2.0);
@@ -773,10 +805,11 @@ bool move_to_pose_impl(double x_in, double y_in, double target_heading_deg,
 
     const Pose2 start_pose = get_pose();
     const double d0_mm = std::hypot(tx_mm - start_pose.x, ty_mm - start_pose.y);
-    const double v_max_mm_s = (std::isfinite(max_vel_in_s) && max_vel_in_s > 0.0)
-                                  ? std::min(tuning.v_max_mm_s(), max_vel_in_s * kMmPerIn)
-                                  : tuning.v_max_mm_s();
-    const double a_max_mm_s2 = std::max(100.0, tuning.a_max_mm_s2());
+    const double batt_scale = BatteryHeadroomScale(available_voltage(), tuning.max_voltage);
+    const double v_max_mm_s = ((std::isfinite(max_vel_in_s) && max_vel_in_s > 0.0)
+                                   ? std::min(tuning.v_max_mm_s(), max_vel_in_s * kMmPerIn)
+                                   : tuning.v_max_mm_s()) * batt_scale;
+    const double a_max_mm_s2 = std::max(100.0, tuning.a_max_mm_s2() * batt_scale);
     const double planned_s = (d0_mm / std::max(100.0, v_max_mm_s)) + 2.0;
     const double limit_s = (std::isfinite(timeout_s) && timeout_s > 0.0)
                                ? timeout_s
@@ -813,9 +846,11 @@ bool move_to_pose_impl(double x_in, double y_in, double target_heading_deg,
 
     const unsigned int log_segment = TelemetryBeginSegment();
     timer clock;
-    double last_s = clock.time(sec);
+    clock.reset();
+    const double start_s = clock.time(sec);
+    double last_s = start_s;
 
-    while (clock.time(sec) < limit_s) {
+    while ((clock.time(sec) - start_s) < limit_s) {
         if (g_motion_cancel_req.load()) {
             stop_drive();
             return false;
@@ -911,7 +946,9 @@ bool move_to_pose_impl(double x_in, double y_in, double target_heading_deg,
         }
 
         const double v_limit = available_voltage();
-        const double vel_v_cap = v_limit * ClampDouble(v_eff_max / std::max(1.0, tuning.v_max_mm_s()), 0.1, 1.0);
+        const double vel_v_cap = std::min(
+            v_limit,
+            tuning.max_voltage * ClampDouble(v_eff_max / std::max(1.0, tuning.v_max_mm_s()), 0.1, 1.0));
         u_lat = ClampDouble(u_lat, -vel_v_cap, vel_v_cap);
 
         const double u_long = reversed ? -u_lat : u_lat;
@@ -932,12 +969,12 @@ bool move_to_pose_impl(double x_in, double y_in, double target_heading_deg,
         const double final_heading_err = WrapToNear(cur.heading, theta_t) - theta_t;
 
         if (TelemetryActive()) {
-            TelemetrySample sample = {
+            g_motion_sample = {
                 log_segment, "boomerang", true, TelemetryTime(), "in",
                 (d0_mm + ref_pos) / kMmPerIn, (d0_mm - dist) / kMmPerIn,
                 ref_vel / kMmPerIn, lat_ctrl.velocity_estimate() / kMmPerIn,
                 ref_acc / kMmPerIn, lat_ctrl.disturbance() / kMmPerIn,
-                "in/s", "in/s^2", u_long, Brain.Battery.voltage(volt),
+                "in/s", "in/s^2", u_long, available_voltage(),
                 out.left, out.right,
                 target_near / kDegToRad, cur.heading / kDegToRad,
                 carrot_x / kMmPerIn, carrot_y / kMmPerIn,
@@ -945,7 +982,7 @@ bool move_to_pose_impl(double x_in, double y_in, double target_heading_deg,
                 0.0,
                 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u
             };
-            log_extended_telemetry(sample, dt);
+            log_extended_telemetry(g_motion_sample, dt);
         }
 
         const MotionExitReason reason = exit_monitor.Update(
@@ -973,18 +1010,19 @@ bool follow_path_ramsete_impl(const BezierPath& path, bool reversed,
         return false;
     }
 
-    BezierPath traj = path;
-    const double v_max_mm_s = (std::isfinite(max_vel_in_s) && max_vel_in_s > 0.0)
-                                  ? std::min(tuning.v_max_mm_s(), max_vel_in_s * kMmPerIn)
-                                  : tuning.v_max_mm_s();
+    g_ramsete_path = path;
+    const double batt_scale = BatteryHeadroomScale(available_voltage(), tuning.max_voltage);
+    const double v_max_mm_s = ((std::isfinite(max_vel_in_s) && max_vel_in_s > 0.0)
+                                   ? std::min(tuning.v_max_mm_s(), max_vel_in_s * kMmPerIn)
+                                   : tuning.v_max_mm_s()) * batt_scale;
 
     // Build per-point curvature velocity profile unless caller already built a custom chained profile
-    if (!traj.has_velocity_profile() || (std::isfinite(max_vel_in_s) && max_vel_in_s > 0.0)) {
-        if (!traj.BuildVelocityProfile(v_max_mm_s,
-                                       tuning.a_max_mm_s2(),
-                                       tuning.lateral_accel_max_mm(),
-                                       tuning.track_width_mm(),
-                                       0.0, 0.0)) {
+    if (!g_ramsete_path.has_velocity_profile() || (std::isfinite(max_vel_in_s) && max_vel_in_s > 0.0)) {
+        if (!g_ramsete_path.BuildVelocityProfile(v_max_mm_s,
+                                                 tuning.a_max_mm_s2() * batt_scale,
+                                                 tuning.lateral_accel_max_mm(),
+                                                 tuning.track_width_mm(),
+                                                 0.0, 0.0)) {
             show_failure("Auton RAMSETE profile err");
             return false;
         }
@@ -995,9 +1033,9 @@ bool follow_path_ramsete_impl(const BezierPath& path, bool reversed,
     }
 
     const RamseteController ramsete = RamseteController::FromTuning();
-    const double duration = traj.profile_duration();
+    const double duration = g_ramsete_path.profile_duration();
     const double limit_s = timeout_for(timeout_s, duration);
-    const double path_len_in = traj.length() / kMmPerIn;
+    const double path_len_in = g_ramsete_path.length() / kMmPerIn;
 
     MotionExitParams exit_params = MotionExitParams::FromTuning();
     exit_params.enable_stall_exit = true;
@@ -1008,15 +1046,17 @@ bool follow_path_ramsete_impl(const BezierPath& path, bool reversed,
 
     const unsigned int log_segment = TelemetryBeginSegment();
     timer clock;
-    double last_s = clock.time(sec);
+    clock.reset();
+    const double start_s = clock.time(sec);
+    double last_s = start_s;
     double elapsed = 0.0;
     double prev_s = 0.0;
     double vel_filtered = 0.0;
 
-    const Point2 end_pt = traj.PointAt(traj.length());
-    const double end_heading = traj.HeadingAt(traj.length()) + (reversed ? kPi : 0.0);
+    const Point2 end_pt = g_ramsete_path.PointAt(g_ramsete_path.length());
+    const double end_heading = g_ramsete_path.HeadingAt(g_ramsete_path.length()) + (reversed ? kPi : 0.0);
 
-    while (clock.time(sec) < limit_s) {
+    while ((clock.time(sec) - start_s) < limit_s) {
         if (g_motion_cancel_req.load()) {
             stop_drive();
             return false;
@@ -1030,12 +1070,12 @@ bool follow_path_ramsete_impl(const BezierPath& path, bool reversed,
         const Pose2 cur = get_pose();
         const bool profile_done = elapsed >= duration;
         const PathProfileState ref = profile_done
-                                         ? PathProfileState{traj.length(), 0.0, 0.0, true}
-                                         : traj.SampleProfileAtTime(elapsed);
+                                         ? PathProfileState{g_ramsete_path.length(), 0.0, 0.0, true}
+                                         : g_ramsete_path.SampleProfileAtTime(elapsed);
 
-        const Point2 ref_pt = traj.PointAt(ref.distance);
-        const double ref_tangent = traj.HeadingAt(ref.distance);
-        const double kappa = traj.CurvatureAt(ref.distance);
+        const Point2 ref_pt = g_ramsete_path.PointAt(ref.distance);
+        const double ref_tangent = g_ramsete_path.HeadingAt(ref.distance);
+        const double kappa = g_ramsete_path.CurvatureAt(ref.distance);
 
         const Pose2 desired = {
             ref_pt.x,
@@ -1051,33 +1091,33 @@ bool follow_path_ramsete_impl(const BezierPath& path, bool reversed,
 
         set_drive(cmd.volts.left, cmd.volts.right);
 
-        const double measured_s = MeasurePathDistance(traj, {cur.x, cur.y});
+        const double measured_s = MeasurePathDistance(g_ramsete_path, {cur.x, cur.y});
         const double inst_vel = (measured_s - prev_s) / dt;
         vel_filtered = 0.7 * vel_filtered + 0.3 * inst_vel;
         prev_s = measured_s;
 
         const double dist_to_end = std::hypot(end_pt.x - cur.x, end_pt.y - cur.y);
         const double heading_err = WrapToNear(cur.heading, end_heading) - end_heading;
-        set_motion_progress(measured_s / kMmPerIn, std::max(0.0, (traj.length() - measured_s) / kMmPerIn));
+        set_motion_progress(measured_s / kMmPerIn, std::max(0.0, (g_ramsete_path.length() - measured_s) / kMmPerIn));
 
         if (TelemetryActive()) {
-            const Point2 closest = traj.PointAt(traj.ProjectDistance({cur.x, cur.y}));
+            const Point2 closest = g_ramsete_path.PointAt(g_ramsete_path.ProjectDistance({cur.x, cur.y}));
             const double cross_track = -(cur.x - closest.x) * std::sin(ref_tangent) +
                                        (cur.y - closest.y) * std::cos(ref_tangent);
-            TelemetrySample sample = {
+            g_motion_sample = {
                 log_segment, "ramsete", true, TelemetryTime(), "in",
                 ref.distance / kMmPerIn, measured_s / kMmPerIn,
                 ref.velocity / kMmPerIn, vel_filtered / kMmPerIn,
                 ref.acceleration / kMmPerIn, 0.0,
                 "in/s", "in/s^2", 0.5 * (cmd.volts.left + cmd.volts.right),
-                Brain.Battery.voltage(volt), cmd.volts.left, cmd.volts.right,
+                available_voltage(), cmd.volts.left, cmd.volts.right,
                 desired.heading / kDegToRad, cur.heading / kDegToRad,
                 ref_pt.x / kMmPerIn, ref_pt.y / kMmPerIn,
                 cur.x / kMmPerIn, cur.y / kMmPerIn,
                 cross_track / kMmPerIn,
                 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0u
             };
-            log_extended_telemetry(sample, dt);
+            log_extended_telemetry(g_motion_sample, dt);
         }
 
         if (!profile_done) {
@@ -1131,7 +1171,8 @@ int async_motion_task_fn()
         case AsyncMotionType::BezierDrive:
             if (std::isfinite(job.a) && std::isfinite(job.b) && std::isfinite(job.c)) {
                 follow_path_impl(job.a * kMmPerIn, job.b * kMmPerIn, job.c * kDegToRad,
-                                 job.d, job.e, job.f, job.g, job.h);
+                                 job.d, job.e, job.f, job.g, job.h,
+                                 tuning.bdrive_a_max_mm_s2(), tuning.bdrive_a_dec_mm_s2());
             }
             break;
 
@@ -1362,7 +1403,8 @@ bool bezier_drive(double forward_in, double right_in, double end_heading_deg,
     return follow_path_impl(forward_in * kMmPerIn, right_in * kMmPerIn,
                             end_heading_deg * kDegToRad,
                             speed_pct, timeout_s,
-                            early_exit_in, v_start_in_s, v_end_in_s);
+                            early_exit_in, v_start_in_s, v_end_in_s,
+                            tuning.bdrive_a_max_mm_s2(), tuning.bdrive_a_dec_mm_s2());
 }
 
 void sdrive()
@@ -1413,9 +1455,10 @@ bool follow_waypoints(const std::vector<Waypoint2>& waypoints, bool reversed, do
         return false;
     }
 
-    const double base_vmax = (std::isfinite(max_vel_in_s) && max_vel_in_s > 0.0)
-                                 ? std::min(tuning.v_max_mm_s(), max_vel_in_s * kMmPerIn)
-                                 : tuning.v_max_mm_s();
+    const double batt_scale = BatteryHeadroomScale(available_voltage(), tuning.max_voltage);
+    const double base_vmax = ((std::isfinite(max_vel_in_s) && max_vel_in_s > 0.0)
+                                  ? std::min(tuning.v_max_mm_s(), max_vel_in_s * kMmPerIn)
+                                  : tuning.v_max_mm_s()) * batt_scale;
 
     // Compute smooth junction velocities between consecutive segments
     const std::size_t n_seg = segments.size();
@@ -1442,7 +1485,7 @@ bool follow_waypoints(const std::vector<Waypoint2>& waypoints, bool reversed, do
             return false;
         }
         if (!segments[i].BuildVelocityProfile(base_vmax,
-                                              tuning.a_max_mm_s2(),
+                                              tuning.a_max_mm_s2() * batt_scale,
                                               tuning.lateral_accel_max_mm(),
                                               tuning.track_width_mm(),
                                               junction_v[i],

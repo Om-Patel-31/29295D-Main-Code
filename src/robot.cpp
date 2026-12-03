@@ -1,5 +1,6 @@
-#include "robot.h"  // Include robot hardware declarations
-#include "tuning.h" // Include tuning parameters for port assignments and dimensions
+#include "robot.h"      // Include robot hardware declarations
+#include "subsystems.h" // Include AverageInstalledMotorPair helper
+#include "tuning.h"     // Include tuning parameters for port assignments and dimensions
 
 // ============================================================================
 // Physical Robot Hardware Configuration
@@ -23,16 +24,16 @@ vex::controller Controller = vex::controller(vex::primary);
 // Ports:
 //   Drive (6:1):   LF=12  LR=2  RF=11  RR=1
 //   Cascade (18:1): LiftL=3  LiftR=4
-//   Chainbar (18:1): Chainbar=5
+//   Chainbar (2x 5.5W): ChainbarL=5  ChainbarR=6
 //   Sensors:       CascadeRot=7  ChainbarRot=8  IMU=19
 //   Pneumatics:    ClampSolenoid=3-Wire Port A
 // -----------------------------------------------------------------------
 
 // Front-left drive motor  (port 12, reversed, 600 RPM blue 6:1)
-vex::motor left_front(vex::PORT12, vex::gearSetting::ratio6_1, true);
+vex::motor left_front(vex::PORT20, vex::gearSetting::ratio6_1, true);
 
 // Rear-left drive motor   (port 2, reversed, 600 RPM blue 6:1)
-vex::motor left_rear(vex::PORT2, vex::gearSetting::ratio6_1, true);
+vex::motor left_rear(vex::PORT10, vex::gearSetting::ratio6_1, true);
 
 // Front-right drive motor (port 11, normal,   600 RPM blue 6:1)
 vex::motor right_front(vex::PORT11, vex::gearSetting::ratio6_1, false);
@@ -46,11 +47,14 @@ vex::motor lift_left(vex::PORT3, vex::gearSetting::ratio18_1, false);
 // Right cascade lift motor (port 4, reversed, 200 RPM green 18:1)
 vex::motor lift_right(vex::PORT4, vex::gearSetting::ratio18_1, true);
 
-// Chainbar motor (port 5, normal, 200 RPM green 18:1)
-vex::motor chainbar(vex::PORT5, vex::gearSetting::ratio18_1, false);
+// Left 5.5W chainbar motor (port 5, normal)
+vex::motor chainbar_left(vex::PORT13, true);
+
+// Right 5.5W chainbar motor (port 6, reversed)
+vex::motor chainbar_right(vex::PORT19, false);
 
 // Single solenoid for double-acting stack clamp piston (3-Wire Port A)
-vex::digital_out clamp_solenoid(Brain.ThreeWirePort.A);
+vex::digital_out clamp_solenoid(Brain.ThreeWirePort.H);
 
 // Cascade lift rotation sensor (port 7)
 vex::rotation cascade_rotation(vex::PORT7);
@@ -59,7 +63,7 @@ vex::rotation cascade_rotation(vex::PORT7);
 vex::rotation chainbar_rotation(vex::PORT8);
 
 // Drivetrain V5 3-Axis Inertial Sensor (port 19)
-vex::inertial imu(vex::PORT19);
+vex::inertial imu(vex::PORT21);
 
 // Global Odometry tracking instance
 Odometry g_odometry;
@@ -68,16 +72,42 @@ Odometry g_odometry;
 // Drivetrain Motor Position Measurement Helpers
 // ============================================================================
 
-// Returns the average rotation of the two left drive motors in degrees
-double average_left_degrees()
+// Returns true if at least one left drive motor is installed
+bool has_left_drive_motor()
 {
-    return 0.5 * (left_front.position(vex::degrees) + left_rear.position(vex::degrees));
+    return left_front.installed() || left_rear.installed();
 }
 
-// Returns the average rotation of the two right drive motors in degrees
+// Returns true if at least one right drive motor is installed
+bool has_right_drive_motor()
+{
+    return right_front.installed() || right_rear.installed();
+}
+
+// Returns true if at least one drive motor is installed on either side
+bool has_any_drive_motor()
+{
+    return has_left_drive_motor() || has_right_drive_motor();
+}
+
+// Returns the average rotation of the installed left drive motors in degrees
+double average_left_degrees()
+{
+    const bool lf_ok = left_front.installed();
+    const bool lr_ok = left_rear.installed();
+    const double lf_deg = lf_ok ? left_front.position(vex::degrees) : 0.0;
+    const double lr_deg = lr_ok ? left_rear.position(vex::degrees) : 0.0;
+    return AverageInstalledMotorPair(lf_ok, lf_deg, lr_ok, lr_deg);
+}
+
+// Returns the average rotation of the installed right drive motors in degrees
 double average_right_degrees()
 {
-    return 0.5 * (right_front.position(vex::degrees) + right_rear.position(vex::degrees));
+    const bool rf_ok = right_front.installed();
+    const bool rr_ok = right_rear.installed();
+    const double rf_deg = rf_ok ? right_front.position(vex::degrees) : 0.0;
+    const double rr_deg = rr_ok ? right_rear.position(vex::degrees) : 0.0;
+    return AverageInstalledMotorPair(rf_ok, rf_deg, rr_ok, rr_deg);
 }
 
 // Returns the average linear travel of the left drive wheels in inches

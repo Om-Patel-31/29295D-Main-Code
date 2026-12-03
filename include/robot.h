@@ -22,10 +22,11 @@ extern vex::motor left_rear;   // Rear-left chassis motor
 extern vex::motor right_front; // Front-right chassis motor
 extern vex::motor right_rear;  // Rear-right chassis motor
 
-// Manipulator motors (2x 18:1 cascade, 1x 18:1 chainbar)
-extern vex::motor lift_left;   // Left cascade lift motor
-extern vex::motor lift_right;  // Right cascade lift motor
-extern vex::motor chainbar;    // Chainbar motor
+// Manipulator motors (2x 18:1 cascade, 2x 5.5W chainbar)
+extern vex::motor lift_left;       // Left cascade lift motor
+extern vex::motor lift_right;      // Right cascade lift motor
+extern vex::motor chainbar_left;   // Left 5.5W chainbar motor
+extern vex::motor chainbar_right;  // Right 5.5W chainbar motor
 
 // Pneumatics (single solenoid -> double-acting stack clamp piston)
 extern vex::digital_out clamp_solenoid;
@@ -38,7 +39,10 @@ extern vex::rotation chainbar_rotation; // Chainbar rotation sensor
 // Global odometry tracking instance
 extern Odometry g_odometry;             // Odometry pose estimator
 
-// Helper functions for reading drivetrain wheel distances
+// Helper functions for checking installed drive motors & reading wheel distances
+bool has_left_drive_motor();
+bool has_right_drive_motor();
+bool has_any_drive_motor();
 double average_left_degrees();  // Average rotation of left drivetrain motors (degrees)
 double average_right_degrees(); // Average rotation of right drivetrain motors (degrees)
 double average_left_inches();   // Average linear distance of left wheels (inches)

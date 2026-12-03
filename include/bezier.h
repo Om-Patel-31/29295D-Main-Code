@@ -73,7 +73,8 @@ public:
     //   vᵢ = min(v_max, √(a_lat_max / |κᵢ|), v_max / (1 + ½·track_width_mm·|κᵢ|))
     bool BuildVelocityProfile(double v_max, double a_max, double a_lat_max,
                               double track_width_mm,
-                              double v_start = 0.0, double v_end = 0.0);
+                              double v_start = 0.0, double v_end = 0.0,
+                              double a_dec = -1.0);
 
     // Samples curvature-limited {velocity, acceleration} at arc distance s (mm)
     PathVelocitySample SampleProfile(double distance) const;

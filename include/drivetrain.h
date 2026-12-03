@@ -3,7 +3,6 @@
 
 #include <algorithm> // std::max
 #include <cmath>     // std::fabs, std::isfinite
-#include "ladrc2.h"  // Ladrc2 active-brake position hold
 #include "quintic.h" // QuinticCurve joystick shaper
 #include "tuning.h"  // RobotTuning driver gains, slew limits, voltage limits
 
@@ -115,93 +114,26 @@ struct DriverSlewLimiter
     }
 };
 
-// Optional LADRC active-brake helper (resists coast drift & pushing via ZOH ESO
-// without harsh firmware hold heating when sticks are inside deadband)
-struct DriverActiveBrake
-{
-    bool latched;
-    double latch_left_in;
-    double latch_right_in;
-    Ladrc2 left_ladrc;
-    Ladrc2 right_ladrc;
-
-    DriverActiveBrake()
-        : latched(false),
-          latch_left_in(0.0),
-          latch_right_in(0.0),
-          left_ladrc(tuning.drive_wc(), tuning.drive_b0, tuning.drive_wo(), tuning.drive_max_disturb),
-          right_ladrc(tuning.drive_wc(), tuning.drive_b0, tuning.drive_wo(), tuning.drive_max_disturb)
-    {
-    }
-
-    // Clears latched hold reference and resets observers when leaving deadband
-    void Release()
-    {
-        latched = false;
-        latch_left_in = 0.0;
-        latch_right_in = 0.0;
-        left_ladrc.Reset(0.0, 0.0);
-        right_ladrc.Reset(0.0, 0.0);
-    }
-
-    // Latches left/right wheel positions on the first deadband cycle, then runs
-    // independent per-side LADRC position holds clamped to ±max_brake_v (default 3.0 V).
-    void Update(double dt_s,
-                double left_pos_in, double right_pos_in,
-                double& out_left_v, double& out_right_v,
-                double max_brake_v = 3.0,
-                const RobotTuning& cfg = tuning)
-    {
-        if (!std::isfinite(dt_s) || dt_s <= 0.0 || dt_s > 1.0 ||
-            !std::isfinite(left_pos_in) || !std::isfinite(right_pos_in) ||
-            !std::isfinite(max_brake_v) || max_brake_v <= 0.0 ||
-            !std::isfinite(cfg.drive_b0) || cfg.drive_b0 <= 1e-6 ||
-            !std::isfinite(cfg.drive_settle_time) || cfg.drive_settle_time <= 1e-4) {
-            out_left_v = 0.0;
-            out_right_v = 0.0;
-            return;
-        }
-
-        if (!latched) {
-            latch_left_in = left_pos_in;
-            latch_right_in = right_pos_in;
-            left_ladrc = Ladrc2(cfg.drive_wc(), cfg.drive_b0, cfg.drive_wo(), cfg.drive_max_disturb);
-            right_ladrc = Ladrc2(cfg.drive_wc(), cfg.drive_b0, cfg.drive_wo(), cfg.drive_max_disturb);
-            left_ladrc.Reset(left_pos_in, 0.0);
-            right_ladrc.Reset(right_pos_in, 0.0);
-            latched = true;
-            out_left_v = 0.0;
-            out_right_v = 0.0;
-            return;
-        }
-
-        const double raw_l = left_ladrc.Update(dt_s, left_pos_in, latch_left_in, 0.0, 0.0);
-        const double raw_r = right_ladrc.Update(dt_s, right_pos_in, latch_right_in, 0.0, 0.0);
-        out_left_v = ClampDriverDouble(raw_l, -max_brake_v, max_brake_v);
-        out_right_v = ClampDriverDouble(raw_r, -max_brake_v, max_brake_v);
-        left_ladrc.SetAppliedInput(out_left_v);
-        right_ladrc.SetAppliedInput(out_right_v);
-    }
-};
-
 // Snapshot of hardware installation and thermal/current diagnostics across the robot
 struct HardwareHealthSummary
 {
     int drive_motors_installed;      // Installed 6:1 drive motors (0..4)
     int cascade_motors_installed;    // Installed 18:1 cascade lift motors (0..2)
-    bool chainbar_motor_installed;   // True if 18:1 chainbar motor is detected
+    int chainbar_motors_installed;   // Installed 5.5W chainbar motors (0..2)
+    bool chainbar_motor_installed;   // True if both 5.5W chainbar motors are detected
     bool imu_installed;              // True if V5 Inertial sensor is detected
     bool cascade_rotation_installed; // True if cascade rotation sensor is detected
     bool chainbar_rotation_installed;// True if chainbar rotation sensor is detected
     double max_drive_temp_c;         // Peak temperature across installed drive motors (°C)
     double max_drive_current_a;      // Peak current magnitude across installed drive motors (Amps)
-    double max_all_temp_c;           // Peak temperature across all 7 installed motors (°C)
+    double max_all_temp_c;           // Peak temperature across all 8 installed motors (°C)
     bool drive_overheating;          // True if max_drive_temp_c ≥ 55.0 °C (V5 motor throttle threshold)
-    bool all_required_ok;            // True if all 7 motors & 3 smart-port sensors are installed
+    bool all_required_ok;            // True if all 8 motors & 3 smart-port sensors are installed
 
     HardwareHealthSummary()
         : drive_motors_installed(0),
           cascade_motors_installed(0),
+          chainbar_motors_installed(0),
           chainbar_motor_installed(false),
           imu_installed(false),
           cascade_rotation_installed(false),
@@ -352,12 +284,8 @@ public:
                 double dt_s,
                 double lift_height_norm = 0.0);
 
-    // Resets slew-rate limiter memory and releases any latched active-brake hold reference
+    // Resets slew-rate limiter memory.
     void ResetSlew();
-
-    // Enables/disables defense/climbing hold mode (vex::hold when sticks are neutral)
-    void SetHoldMode(bool hold);
-    bool IsHoldMode() const { return hold_mode_; }
 
     // Enables/disables Curvature ("Cheesy") Drive (overrides tuning.driver_use_curvature)
     void SetCurvatureDrive(bool enabled);
@@ -392,12 +320,10 @@ private:
     QuinticCurve throttle_curve_;    // Forward/reverse joystick shaper (Axis 3)
     QuinticCurve turn_curve_;        // Steering joystick shaper (Axis 1)
     DriverSlewLimiter slew_limiter_; // Per-side anti-tip voltage slew limiter
-    DriverActiveBrake active_brake_; // Optional LADRC active-brake hold when idle
     double left_volts_;              // Last commanded left side voltage
     double right_volts_;             // Last commanded right side voltage
     double last_max_volts_;          // Effective height-scaled speed ceiling
     double last_slew_rate_;          // Effective height-scaled slew rate
-    bool hold_mode_;                 // true = vex::hold when idle, false = vex::coast / active brake
     bool curvature_overridden_;      // true once SetCurvatureDrive() is explicitly called
     bool curvature_mode_;            // Runtime override for curvature drive
 };

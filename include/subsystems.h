@@ -6,21 +6,26 @@
 #include "tuning.h"
 
 // ============================================================================
-// Subsystems: ADRC Cascade Lift, ADRC Chainbar & Pneumatic Stack Clamp
+// Subsystems: ADRC Cascade Lift, ADRC 2x 5.5W Chainbar & Pneumatic Stack Clamp
 // ============================================================================
 // Split into two cleanly separated layers:
 //   1. Pure-C++11, host-testable control cores (zero vex.h dependency):
 //        - LiftAdrcCore: Physics-modeled ADRC (exact discrete ZOH ESO via
 //          Ladrc2::UpdateWithFeedforward) + TrapezoidalProfile reference
 //          generation + gravity/friction/viscous feedforward + soft limits +
-//          external cascade rotation sensor priority + dual-motor desync fault.
-//        - ChainbarAdrcCore: Physics-modeled ADRC + TrapezoidalProfile preset
-//          & manual hold controller for the 18:1 chainbar + rotation sensor.
+//          battery-headroom profile scaling + external cascade rotation sensor
+//          priority + dual-motor desync fault.
+//        - ChainbarController: Physics-modeled ADRC (exact discrete ZOH ESO via
+//          Ladrc2::UpdateWithFeedforward) + TrapezoidalProfile preset &
+//          direct manual + loaded-hold controller for the 2x 5.5W chainbar.
+//        - ScoringSequenceMacro: 7-stage scoring sequence state machine
+//          coordinating cascade lift, chainbar, and pneumatic clamp release.
 //        - PneumaticClamp: State & polarity helper for the single-solenoid
 //          double-acting stack clamp piston.
 //   2. V5 Hardware Subsystem Manager (#ifdef VexV5):
 //        - Thread-safe 10 ms background vex::task driving lift_left,
-//          lift_right, chainbar, and clamp_solenoid from robot.h.
+//          lift_right, chainbar_left, chainbar_right, and clamp_solenoid
+//          from robot.h.
 // ============================================================================
 
 // Operating states for the cascade lift controller
@@ -38,11 +43,30 @@ enum class LiftPreset
     Stow = 0,
     Low = 1,
     Mid = 2,
-    High = 3
+    High = 3,
+    Top = 4
 };
+
+static const int kLiftPresetCount = 5;
+
+// Converts between 0-based stage index [0..4] and LiftPreset
+LiftPreset LiftPresetFromStage(int stage);
+int LiftStageFromPreset(LiftPreset preset);
 
 // Returns the default target angle (degrees) for a lift preset
 double DefaultLiftPresetDeg(LiftPreset preset);
+
+// Averages a pair of installed/finite motor readings (returns single valid reading if
+// only one is installed, or 0.0 if neither is installed/finite).
+double AverageInstalledMotorPair(bool first_ok, double first_val,
+                                 bool second_ok, double second_val);
+
+// Resolves dual-motor positions for LiftAdrcCore: preserves distinct readings when
+// both motors are installed, mirrors the remaining motor when only one is installed
+// (avoiding false FaultDesync), and returns false with 0.0 outputs if neither is installed.
+bool ResolveDualMotorPositions(bool left_ok, double left_deg,
+                               bool right_ok, double right_deg,
+                               double& out_left, double& out_right);
 
 // Configuration parameters for LiftAdrcCore (all angles in degrees)
 struct LiftConfig
@@ -142,10 +166,86 @@ private:
     double manual_voltage_;
     double last_voltage_;
     double last_u_ff_;
+    double last_v_limit_;
     double settle_timer_;
     bool settled_;
     bool initialized_;
     bool pending_target_;
+};
+
+static const int kScoringStageCount = 7;
+
+// Scoring stage mapping helpers (stages 0..6):
+//   0: Base (Stow)
+//   1..2: Low/Floor scoring with lift at Stow (chainbar extends to 180 deg)
+//   3..6: Cascade stages 1..4 (Low/Mid/High/Top) + chainbar 180 deg
+LiftPreset ScoringStageLiftPreset(int stage);
+bool ScoringStageUsesCascade(int stage);
+bool ScoringStageIsScoring(int stage);
+
+// Phase of the 7-stage scoring sequence state machine
+enum class ScoringPhase
+{
+    Idle = 0,
+    MovingToScore = 1,
+    WaitingForRelease = 2,
+    ReleaseDelay = 3,
+    ReturningChainbar = 4,
+    ReturningLift = 5
+};
+
+// Command output produced each tick by ScoringSequenceMacro::Update
+struct ScoringCommand
+{
+    bool set_lift_target;
+    LiftPreset lift_preset;
+    bool set_chainbar_target;
+    double chainbar_target_deg;
+    int stage;
+    ScoringPhase phase;
+    bool jumped_to_base;
+};
+
+// Pure-C++11 7-stage scoring sequence macro controller:
+//   - UP rising edge increments stage [0..6] and starts MovingToScore
+//   - Single DOWN rising edge decrements stage [0..6] and arms double-tap
+//   - Double-tap DOWN within double_tap_window_s jumps safely back to Stage 0
+//   - Retracts chainbar after clamp release (+ release_delay_s), then lift if cascade
+class ScoringSequenceMacro
+{
+public:
+    explicit ScoringSequenceMacro(double double_tap_window_s = 0.35, double release_delay_s = 0.15);
+    static ScoringSequenceMacro FromTuning();
+
+    void Configure(double double_tap_window_s, double release_delay_s = 0.15);
+    void SyncFromTuning();
+    void Reset(int stage = 0, bool up_pressed = false, bool down_pressed = false, bool clamp_closed = true);
+    void OnManualOverride(bool up_pressed, bool down_pressed, bool clamp_closed);
+
+    ScoringCommand Update(double dt, bool up_pressed, bool down_pressed, bool clamp_closed,
+                          bool lift_settled, bool chainbar_settled,
+                          double cb_home_deg, double cb_score_deg);
+
+    int current_stage() const { return current_stage_; }
+    ScoringPhase current_phase() const { return phase_; }
+    bool double_tap_armed() const { return down_tap_armed_; }
+    double double_tap_window_s() const { return double_tap_window_s_; }
+    double release_delay_s() const { return release_delay_s_; }
+
+private:
+    double double_tap_window_s_;
+    double release_delay_s_;
+    int current_stage_;
+    ScoringPhase phase_;
+    bool prev_up_;
+    bool prev_down_;
+    bool prev_clamp_closed_;
+    bool down_tap_armed_;
+    double down_tap_elapsed_s_;
+    bool release_triggered_;
+    double delay_elapsed_s_;
+    bool return_lift_after_cb_;
+    int phase_ticks_;
 };
 
 // Operating states for the chainbar controller
@@ -168,14 +268,14 @@ enum class ChainbarPreset
 // Returns the default target angle (degrees) for a chainbar preset
 double DefaultChainbarPresetDeg(ChainbarPreset preset);
 
-// Configuration parameters for ChainbarAdrcCore (all angles in degrees)
+// Configuration parameters for ChainbarController (all angles in degrees)
 struct ChainbarConfig
 {
     double wc;               // Controller closed-loop bandwidth ω_c (rad/s)
     double wo;               // ESO observer bandwidth ω₀ (rad/s)
     double b0;               // Angular acceleration authority b₀ (°/s² per Volt)
     double max_disturb;      // Residual ESO disturbance clamp (°/s²)
-    double kG;               // Gravity compensation feedforward (Volts)
+    double kG;               // Gravity compensation peak feedforward (Volts at 90°)
     double kS;               // Static friction feedforward (Volts)
     double kV;               // Viscous / back-EMF feedforward (Volts / (°/s))
     double max_vel_deg_s;    // Trapezoidal profile cruise speed limit (°/s)
@@ -191,12 +291,12 @@ struct ChainbarConfig
     static ChainbarConfig FromTuning();
 };
 
-// Pure-C++11 ADRC preset + manual-hold controller for the 18:1 chainbar
-class ChainbarAdrcCore
+// Pure-C++11 physics-modeled LADRC preset + direct manual + hold controller for 2x 5.5W chainbar
+class ChainbarController
 {
 public:
-    ChainbarAdrcCore();
-    explicit ChainbarAdrcCore(const ChainbarConfig& config);
+    ChainbarController();
+    explicit ChainbarController(const ChainbarConfig& config);
 
     void Configure(const ChainbarConfig& config);
     void SyncFromTuning();
@@ -219,11 +319,12 @@ public:
     double reference_velocity_deg_s() const { return ref_vel_; }
     ChainbarState state() const { return state_; }
     bool is_settled() const { return settled_; }
+    bool should_hold_brake() const { return hold_brake_; }
     const ChainbarConfig& config() const { return cfg_; }
 
 private:
     double ClampPosition(double deg) const;
-    double ComputeFeedforward(double ref_vel_deg_s) const;
+    double ComputeFeedforward(double pos_deg, double ref_vel_deg_s) const;
     bool StartProfileFrom(double start_pos_deg, double start_vel_deg_s, double clamped_target);
 
     ChainbarConfig cfg_;
@@ -239,8 +340,10 @@ private:
     double manual_voltage_;
     double last_voltage_;
     double last_u_ff_;
+    double last_v_limit_;
     double settle_timer_;
     bool settled_;
+    bool hold_brake_;
     bool initialized_;
     bool pending_target_;
 };
@@ -288,6 +391,7 @@ void subsystems_zero_chainbar();
 void lift_set_preset_deg(LiftPreset preset, double deg);
 double lift_get_preset_deg(LiftPreset preset);
 bool lift_to(LiftPreset preset);
+bool lift_to_stage(int stage);
 bool lift_to_deg(double deg);
 void lift_manual_voltage(double volts);
 void lift_stop_hold();
@@ -308,6 +412,11 @@ bool chainbar_to(ChainbarPreset preset);
 bool chainbar_to_deg(double deg);
 void chainbar_manual_voltage(double volts);
 void chainbar_stop_hold();
+void chainbar_spin(double volts);
+void chainbar_spin_pct(double pct);
+void chainbar_stop();
+bool chainbar_to_home();
+bool chainbar_to_score();
 double chainbar_position_deg();
 double chainbar_target_deg();
 double chainbar_last_voltage();

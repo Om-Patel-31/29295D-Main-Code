@@ -233,7 +233,8 @@ double BezierPath::ProjectDistance(Point2 point) const
 
 bool BezierPath::BuildVelocityProfile(double v_max, double a_max, double a_lat_max,
                                       double track_width_mm,
-                                      double v_start, double v_end)
+                                      double v_start, double v_end,
+                                      double a_dec)
 {
     has_profile_ = false;
     profile_duration_ = 0.0;
@@ -243,9 +244,12 @@ bool BezierPath::BuildVelocityProfile(double v_max, double a_max, double a_lat_m
         !std::isfinite(a_lat_max) || a_lat_max <= 0.0 ||
         !std::isfinite(track_width_mm) || track_width_mm < 0.0 ||
         !std::isfinite(v_start) || v_start < 0.0 ||
-        !std::isfinite(v_end) || v_end < 0.0) {
+        !std::isfinite(v_end) || v_end < 0.0 ||
+        !std::isfinite(a_dec)) {
         return false;
     }
+
+    const double decel = (a_dec > 0.0) ? a_dec : a_max;
 
     // 1. Curvature & differential-drive kinematic velocity ceiling at each sample
     for (int i = 0; i <= samples; ++i) {
@@ -270,11 +274,11 @@ bool BezierPath::BuildVelocityProfile(double v_max, double a_max, double a_lat_m
         }
     }
 
-    // 3. Backward deceleration pass: vᵢ ≤ √(v_{i+1}² + 2·a_max·ds)
+    // 3. Backward deceleration pass: vᵢ ≤ √(v_{i+1}² + 2·decel·ds)
     for (int i = samples - 1; i >= 0; --i) {
         const double ds = std::max(0.0, table_[i + 1] - table_[i]);
         const double v_next = vel_profile_[i + 1];
-        const double v_reach = std::sqrt(v_next * v_next + 2.0 * a_max * ds);
+        const double v_reach = std::sqrt(v_next * v_next + 2.0 * decel * ds);
         if (v_reach < vel_profile_[i]) {
             vel_profile_[i] = v_reach;
         }
@@ -289,7 +293,7 @@ bool BezierPath::BuildVelocityProfile(double v_max, double a_max, double a_lat_m
         if (v_avg > 1e-6) {
             dt_seg = ds / v_avg;
         } else if (ds > 1e-9) {
-            dt_seg = std::sqrt(2.0 * ds / a_max);
+            dt_seg = std::sqrt(2.0 * ds / std::min(a_max, decel));
         }
         time_table_[i] = time_table_[i - 1] + dt_seg;
     }

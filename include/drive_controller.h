@@ -65,6 +65,12 @@ double MeasurePathDistance(const BezierPath& path, const Point2& point);
 // is preserved during saturation.
 DriveVoltages MixAngularPriority(double u_long, double u_turn, double voltage_limit);
 
+// Battery-aware trajectory headroom scale in [min_scale, 1.0]:
+// scales velocity/acceleration ceilings proportionally to available supply voltage
+// so LADRC & RAMSETE profiles remain unsaturated and accurate on low battery.
+double BatteryHeadroomScale(double supply_voltage, double nominal_voltage,
+                            double min_scale = 0.45);
+
 // Configurable exit criteria: dual-tier settle, early exit chaining, and velocity-stall exit
 struct MotionExitParams
 {
@@ -148,13 +154,21 @@ public:
     bool StartPath(const BezierPath& path, const Pose2& measured,
                    double vmax, double amax,
                    double v_start = 0.0, double v_end = 0.0,
-                   bool use_curvature_profile = true);
+                   bool use_curvature_profile = true,
+                   double a_dec = -1.0,
+                   double supply_voltage = 0.0);
 
     // Executes one discrete control cycle, computing angular-priority left/right voltages
     DriveVoltages Update(double dt, const Pose2& measured, double supply_voltage);
 
     // Resets controller and observer states to idle
     void Reset(const Pose2& measured);
+
+    // Reloads LADRC gains and resets exit/state members in-place from global `tuning`
+    void SyncFromTuning();
+
+    // Overrides longitudinal LADRC gains in-place (call after SyncFromTuning(), before StartPath())
+    void SetLongitudinalGains(double wc, double b0, double wo, double max_disturb);
 
     // Configures optional linear and rotational velocity settling thresholds
     void SetSettleSpeeds(double speed, double turn_rate);

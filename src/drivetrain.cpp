@@ -37,12 +37,10 @@ Drivetrain::Drivetrain(double deadband_pct)
     : throttle_curve_(deadband_pct, 0.25, 0.75), // Throttle shaper
       turn_curve_(deadband_pct, 0.35, 0.65),     // Steering shaper
       slew_limiter_(),                           // Anti-tip voltage slew limiter
-      active_brake_(),                           // Optional soft active-brake latch
       left_volts_(0.0),                          // No left command yet
       right_volts_(0.0),                         // No right command yet
       last_max_volts_(0.0),                      // Updated on each Arcade() call
       last_slew_rate_(0.0),                      // Updated on each Arcade() call
-      hold_mode_(false),                         // Default idle stop mode is vex::coast
       curvature_overridden_(false),              // Follow tuning.driver_use_curvature until overridden
       curvature_mode_(false)                     // Runtime override value
 {
@@ -56,11 +54,15 @@ void Drivetrain::SetVoltage(double left_volts, double right_volts)
         return;
     }
 
-    const double limit = (std::isfinite(tuning.max_voltage) && tuning.max_voltage > 0.0)
-                             ? tuning.max_voltage
-                             : 0.0;
+    const double config_limit = (std::isfinite(tuning.max_voltage) && tuning.max_voltage > 0.0)
+                                    ? tuning.max_voltage
+                                    : 0.0;
+    const double batt_v = Brain.Battery.voltage(vex::volt);
+    const double limit = (std::isfinite(batt_v) && batt_v > 0.0)
+                             ? std::min(config_limit, batt_v)
+                             : config_limit;
     if (limit <= 0.0) {
-        Stop(vex::coast);
+        Stop(vex::hold);
         return;
     }
 
@@ -80,7 +82,7 @@ void Drivetrain::SetVoltage(double left_volts, double right_volts)
     right_volts_ = right_volts; // Record right command
 }
 
-// Stops all four drive motors and clears slew / active-brake state
+// Stops all four drive motors and clears slew state
 void Drivetrain::Stop(vex::brakeType mode)
 {
     left_front.stop(mode);  // Front-left
@@ -90,23 +92,12 @@ void Drivetrain::Stop(vex::brakeType mode)
     left_volts_ = 0.0;      // Clear left command
     right_volts_ = 0.0;     // Clear right command
     slew_limiter_.Reset();  // Ramp cleanly from 0 V on next drive command
-    active_brake_.Release();
 }
 
-// Resets slew-rate limiter memory and releases any latched active-brake reference
+// Resets slew-rate limiter memory
 void Drivetrain::ResetSlew()
 {
     slew_limiter_.Reset();
-    active_brake_.Release();
-}
-
-// Enables/disables defense/climbing hold mode when sticks are in deadband
-void Drivetrain::SetHoldMode(bool hold)
-{
-    hold_mode_ = hold;
-    if (hold_mode_) {
-        active_brake_.Release();
-    }
 }
 
 // Enables/disables Curvature ("Cheesy") Drive at runtime
@@ -128,7 +119,7 @@ void Drivetrain::Arcade(double fwd_pct, double turn_pct)
 }
 
 // Full anti-tip arcade/curvature driver control with height-scaled slew/speed ceiling
-// and coast / hold / active-brake idle ergonomics
+// and hold braking at neutral
 void Drivetrain::Arcade(double fwd_pct,
                         double turn_pct,
                         double dt_s,
@@ -149,33 +140,10 @@ void Drivetrain::Arcade(double fwd_pct,
     last_slew_rate_ = out.slew_v_per_s;
 
     if (out.in_deadband) {
-        if (hold_mode_) {
-            // Defense / climbing hold mode
-            Stop(vex::hold);
-        } else if (std::isfinite(tuning.driver_active_brake_max_v) &&
-                   tuning.driver_active_brake_max_v > 0.0) {
-            // Clamped LADRC active brake resists coast drift and external pushing
-            // without triggering high-current firmware hold heating
-            double brake_left_v = 0.0;
-            double brake_right_v = 0.0;
-            const double dt_safe = (std::isfinite(dt_s) && dt_s > 0.0) ? dt_s : kDefaultDriverDtS;
-            active_brake_.Update(dt_safe,
-                                 average_left_inches(),
-                                 average_right_inches(),
-                                 brake_left_v,
-                                 brake_right_v,
-                                 tuning.driver_active_brake_max_v,
-                                 tuning);
-            SetVoltage(brake_left_v, brake_right_v);
-            slew_limiter_.SetState(left_volts_, right_volts_);
-        } else {
-            // Default idle stop mode: coast prevents drive motor overheating and tipping
-            Stop(vex::coast);
-        }
+        Stop(vex::hold);
         return;
     }
 
-    active_brake_.Release();
     SetVoltage(out.left_volts, out.right_volts);
     slew_limiter_.SetState(left_volts_, right_volts_);
 }
@@ -257,10 +225,14 @@ HardwareHealthSummary Drivetrain::GetHardwareSummary() const
         }
     }
 
-    if (chainbar.installed()) {
-        s.chainbar_motor_installed = true;
-        s.max_all_temp_c = std::max(s.max_all_temp_c, ReadMotorTempC(chainbar));
+    vex::motor* chainbar_motors[2] = { &chainbar_left, &chainbar_right };
+    for (int i = 0; i < 2; ++i) {
+        if (chainbar_motors[i]->installed()) {
+            ++s.chainbar_motors_installed;
+            s.max_all_temp_c = std::max(s.max_all_temp_c, ReadMotorTempC(*chainbar_motors[i]));
+        }
     }
+    s.chainbar_motor_installed = (s.chainbar_motors_installed == 2);
 
     s.imu_installed = imu.installed();
     s.cascade_rotation_installed = cascade_rotation.installed();
@@ -269,7 +241,7 @@ HardwareHealthSummary Drivetrain::GetHardwareSummary() const
 
     s.all_required_ok = (s.drive_motors_installed == 4) &&
                         (s.cascade_motors_installed == 2) &&
-                        s.chainbar_motor_installed &&
+                        (s.chainbar_motors_installed == 2) &&
                         s.imu_installed &&
                         s.cascade_rotation_installed &&
                         s.chainbar_rotation_installed;
@@ -293,7 +265,8 @@ bool Drivetrain::CheckAllHardware(bool print_to_brain)
             { &right_rear,        "Drive RR" },
             { &lift_left,         "Cascade L" },
             { &lift_right,        "Cascade R" },
-            { &chainbar,          "Chainbar" },
+            { &chainbar_left,     "Chainbar L" },
+            { &chainbar_right,    "Chainbar R" },
             { &imu,               "IMU" },
             { &cascade_rotation,  "Cascade Rot" },
             { &chainbar_rotation, "Chainbar Rot" }
